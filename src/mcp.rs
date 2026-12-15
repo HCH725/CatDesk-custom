@@ -28,7 +28,7 @@ const SERVER_VERSION: &str = "4.0.0";
 pub(crate) const MODERN_MCP_PROTOCOL_VERSION: &str = "2026-07-28";
 const SERVER_INFO_META_KEY: &str = "io.modelcontextprotocol/serverInfo";
 const UI_TEMPLATE_URI: &str = "ui://widget/catdesk-dashboard.html";
-const WIDGET_RESOURCE_REVISION: u32 = 6;
+const WIDGET_RESOURCE_REVISION: u32 = 8;
 const UI_TEMPLATE_MIME_TYPE: &str = "text/html;profile=mcp-app";
 pub(crate) const WIDGET_PAYLOAD_META_KEY: &str = "catdesk/widgetPayload";
 const CATDESK_WIDGET_HTML: &str = include_str!("widget/catdesk_dashboard.html");
@@ -173,17 +173,28 @@ pub(crate) async fn handle_request_with_show_detail_mode(
     match req.method.as_str() {
         "server/discover" => Some(handle_server_discover(req, show_detail_mode)),
         m if m.starts_with("notifications/") => None,
-        "tools/list" => Some(
-            handle_tools_list_with_show_detail_mode(
-                req,
-                mode,
-                tool_mode,
-                handoff_enabled,
-                devtools,
-                show_detail_mode,
-            )
-            .await,
-        ),
+        "tools/list" => {
+            #[allow(unused_mut)]
+            let mut listing = handle_tools_list_with_show_detail_mode(
+                req, mode, tool_mode, handoff_enabled, devtools, show_detail_mode,
+            ).await;
+            #[cfg(target_os = "macos")]
+            if let Some(tools) = listing.result.as_mut()
+                .and_then(|result| result.get_mut("tools"))
+                .and_then(Value::as_array_mut)
+            {
+                if !crate::macos_codex::available(Path::new(workspace_root), sandbox_enabled) {
+                    tools.retain(|tool| !matches!(tool.get("name").and_then(Value::as_str),
+                        Some("run_command" | "start_command" | "poll_command" | "cancel_command")));
+                }
+                if mode.computer_enabled() && tool_mode.write_tools_enabled()
+                    && crate::hermes_ipc::Route::configured(workspace_root).is_ok()
+                {
+                    tools.push(crate::hermes_ipc::descriptor());
+                }
+            }
+            Some(listing)
+        },
         "tools/call" => {
             let tool_name = tool_name_from_request(req);
             if tool_name != "catdesk_instruction" && !catdesk_instruction_called {
@@ -243,7 +254,7 @@ fn server_capabilities(show_detail_mode: ShowDetailMode) -> Value {
     }
 }
 
-fn handle_server_discover(
+pub(crate) fn handle_server_discover(
     req: &JsonRpcRequest,
     show_detail_mode: ShowDetailMode,
 ) -> JsonRpcResponse {
@@ -473,6 +484,7 @@ fn local_tool_output_schema(name: &str) -> Option<Value> {
     match name {
         "catdesk_instruction" => {
             properties.insert("instructionText".to_string(), json!({ "type": "string" }));
+            properties.insert("workspaceRoot".to_string(), json!({ "type": "string" }));
         }
         "read" => {
             properties.insert(
@@ -759,11 +771,8 @@ fn catdesk_instruction_tool_descriptor() -> Value {
     json!({
         "name": "catdesk_instruction",
         "title": "Get usage instructions",
-        "description": "Read CatDesk operating guidance. You must call this tool successfully once after CatDesk starts before calling any other CatDesk tool.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {}
-        },
+        "description": "Read CatDesk operating guidance and the tools available in the selected workspace. Each routed ChatGPT session must call this tool successfully after binding to a workspace before using other CatDesk tools. Outside shared routing, call it successfully once after CatDesk starts.",
+        "inputSchema": crate::instruction_model::input_schema(),
         "annotations": { "readOnlyHint": true, "openWorldHint": false, "destructiveHint": false }
     })
 }
@@ -827,6 +836,89 @@ async fn handle_tools_list(
     .await
 }
 
+static ROUTER_DEVTOOLS_TOOLS: tokio::sync::OnceCell<Vec<Value>> =
+    tokio::sync::OnceCell::const_new();
+
+/// Seed a deterministic DevTools catalog in HTTP router tests without spawning Chrome.
+#[cfg(test)]
+pub(crate) fn seed_router_devtools_tools_for_tests() {
+    let _ = ROUTER_DEVTOOLS_TOOLS.set(vec![
+        json!({"name":"navigate_page","inputSchema":{"type":"object"}}),
+        json!({"name":"take_screenshot","inputSchema":{"type":"object"}}),
+    ]);
+}
+
+/// Query chrome-devtools-mcp directly and cache successful discovery only.
+async fn router_devtools_tools() -> Result<Vec<Value>, String> {
+    ROUTER_DEVTOOLS_TOOLS
+        .get_or_try_init(|| async {
+            tokio::time::timeout(std::time::Duration::from_secs(60), async {
+                let bridge = DevtoolsBridge::start(None).await?;
+                let tools = fetch_devtools_tools(&bridge).await.ok_or_else(|| {
+                    "chrome-devtools-mcp tools/list returned no tool definitions".to_string()
+                });
+                bridge.lock().await.stop().await;
+                tools
+            })
+            .await
+            .map_err(|_| "chrome-devtools-mcp tool discovery timed out".to_string())?
+        })
+        .await
+        .cloned()
+}
+
+/// Connector catalog independent of live Workers and session binding.
+pub async fn router_tool_catalog(
+    id: Option<Value>,
+    show_detail_mode: ShowDetailMode,
+) -> Result<JsonRpcResponse, String> {
+    let browser_tools = router_devtools_tools().await?;
+    Ok(router_tool_catalog_with_browser_tools(id, browser_tools, show_detail_mode).await)
+}
+
+async fn router_tool_catalog_with_browser_tools(
+    id: Option<Value>,
+    browser_tools: Vec<Value>,
+    show_detail_mode: ShowDetailMode,
+) -> JsonRpcResponse {
+    let req = JsonRpcRequest {
+        jsonrpc: "2.0".into(),
+        id,
+        method: "tools/list".into(),
+        params: json!({}),
+    };
+    let mut response = handle_tools_list_with_show_detail_mode(
+        &req,
+        Mode::Both,
+        ToolMode::MultiTools,
+        true,
+        &None,
+        show_detail_mode,
+    )
+    .await;
+    if let Some(tools) = response
+        .result
+        .as_mut()
+        .and_then(|result| result.get_mut("tools"))
+        .and_then(Value::as_array_mut)
+    {
+        for mut tool in browser_tools {
+            ensure_tool_descriptor_widget_template_with_show_detail_mode(
+                &mut tool,
+                show_detail_mode,
+            );
+            tools.push(tool);
+        }
+        // The shared catalog describes possible operations; each worker still enforces
+        // the bound project, the private socket and its access mode on tools/call.
+        #[cfg(target_os = "macos")]
+        if crate::hermes_ipc::router_catalog_opt_in() {
+            tools.push(crate::hermes_ipc::descriptor());
+        }
+    }
+    response
+}
+
 async fn handle_tools_list_with_show_detail_mode(
     req: &JsonRpcRequest,
     mode: Mode,
@@ -835,7 +927,29 @@ async fn handle_tools_list_with_show_detail_mode(
     devtools: &Option<Arc<Mutex<DevtoolsBridge>>>,
     show_detail_mode: ShowDetailMode,
 ) -> JsonRpcResponse {
-    let mut tools: Vec<Value> = Vec::new();
+    let browser_tools = if mode.browser_enabled() {
+        match devtools {
+            Some(bridge) => fetch_devtools_tools(bridge).await,
+            None => None,
+        }
+    } else {
+        None
+    };
+    let mut tools = worker_tool_descriptors(mode, tool_mode, handoff_enabled, browser_tools);
+    for tool in &mut tools {
+        ensure_local_tool_output_schema(tool);
+        ensure_tool_descriptor_widget_template_with_show_detail_mode(tool, show_detail_mode);
+    }
+    JsonRpcResponse::success(req.id.clone(), json!({ "tools": tools }))
+}
+
+fn worker_tool_descriptors(
+    mode: Mode,
+    tool_mode: ToolMode,
+    handoff_enabled: bool,
+    browser_tools: Option<Vec<Value>>,
+) -> Vec<Value> {
+    let mut tools = Vec::new();
 
     // Computer tools
     if mode.computer_enabled() {
@@ -1059,24 +1173,15 @@ async fn handle_tools_list_with_show_detail_mode(
     }
 
     // Browser tools — get from devtools bridge
-    if mode.browser_enabled() {
-        if let Some(bridge) = devtools {
-            if let Some(dt_tools) = fetch_devtools_tools(bridge).await {
-                if tool_mode.read_only() {
-                    tools.extend(dt_tools.into_iter().filter(tool_is_read_only));
-                } else {
-                    tools.extend(dt_tools);
-                }
-            }
+    if let Some(browser_tools) = browser_tools {
+        if tool_mode.read_only() {
+            tools.extend(browser_tools.into_iter().filter(tool_is_read_only));
+        } else {
+            tools.extend(browser_tools);
         }
     }
 
-    for tool in &mut tools {
-        ensure_local_tool_output_schema(tool);
-        ensure_tool_descriptor_widget_template_with_show_detail_mode(tool, show_detail_mode);
-    }
-
-    JsonRpcResponse::success(req.id.clone(), json!({ "tools": tools }))
+    tools
 }
 
 // ── tools/call ──────────────────────────────────────────────
@@ -1132,6 +1237,28 @@ async fn handle_tools_call_with_show_detail_mode(
         return tool_error_response(req, "Unknown tool: create_handoff".to_string());
     }
 
+    #[cfg(target_os = "macos")]
+    if tool_name == crate::hermes_ipc::TOOL {
+        if !mode.computer_enabled() || !tool_mode.write_tools_enabled() {
+            return tool_error_response(req, "Hermes session creation and prompts require an approved read-write worker.".into());
+        }
+        let route = match crate::hermes_ipc::Route::configured(workspace_root) {
+            Ok(route) => route,
+            Err(_) => return tool_error_response(req, "No private Hermes bridge is configured for the selected worker.".into()),
+        };
+        let args = params.get("arguments").unwrap_or(&Value::Null);
+        return match route.invoke(args).await {
+            Ok(result) => tool_success_response_with_structured(req, result.to_string(), json!({
+                "toolName": crate::hermes_ipc::TOOL, "success": true, "hermes": result
+            })),
+            Err(error) => tool_error_response(req, if error.kind() == std::io::ErrorKind::InvalidInput {
+                "Invalid Hermes action or arguments. Allowed actions: create, submit, history.".into()
+            } else {
+                "The configured Hermes bridge denied the request or is unavailable.".into()
+            }),
+        };
+    }
+
     let change_session = (show_detail_mode != ShowDetailMode::Disable).then(|| {
         ChangeSession::begin(
             Path::new(workspace_root),
@@ -1148,8 +1275,10 @@ async fn handle_tools_call_with_show_detail_mode(
                 mode,
                 tool_mode,
                 handoff_enabled,
+                devtools,
                 show_detail_mode,
             )
+            .await
         // Local computer tools
         } else if mode.computer_enabled() {
             if matches!(
@@ -1190,7 +1319,7 @@ async fn handle_tools_call_with_show_detail_mode(
             } else {
                 match tool_name.as_str() {
                     "read" => handle_read_files(req, workspace_root),
-                    "search" => handle_search_text(req, workspace_root),
+                    "search" => handle_search_text(req, workspace_root, tool_mode).await,
                     "create_handoff" if handoff_enabled => {
                         handle_create_handoff(req, workspace_root)
                     }
@@ -1439,7 +1568,7 @@ async fn handle_start_command(
         Ok(value) => value,
         Err(error) => return tool_error_response(req, error),
     };
-    let cwd = match workspace_tools::resolve_read_path(workspace_root, cwd_input) {
+    let cwd = match command::resolve_workspace_path(workspace_root, cwd_input) {
         Ok(path) => path,
         Err(error) => {
             return tool_error_response(
@@ -1625,7 +1754,7 @@ async fn handle_run_command(
         return tool_error_response(req, message.into());
     }
 
-    let cwd = match workspace_tools::resolve_read_path(workspace_root, cwd_input) {
+    let cwd = match command::resolve_workspace_path(workspace_root, cwd_input) {
         Ok(p) => p,
         Err(e) => {
             return tool_error_response(req, format!("code: PATH_OUTSIDE_WORKSPACE\nmessage: {e}"));
@@ -1641,19 +1770,16 @@ async fn handle_run_command(
     };
 
     if let Some(intercept) = command::detect_list_files_intercept(&effective_command) {
-        let listing_path = match workspace_tools::resolve_read_path_from_cwd(
-            workspace_root,
-            &cwd,
-            intercept.path.as_deref(),
-        ) {
-            Ok(path) => path,
-            Err(e) => {
-                return tool_error_response(
-                    req,
-                    format!("code: PATH_OUTSIDE_WORKSPACE\nmessage: {e}"),
-                );
-            }
-        };
+        let listing_path =
+            match command::resolve_command_path(workspace_root, &cwd, intercept.path.as_deref()) {
+                Ok(path) => path,
+                Err(e) => {
+                    return tool_error_response(
+                        req,
+                        format!("code: PATH_OUTSIDE_WORKSPACE\nmessage: {e}"),
+                    );
+                }
+            };
         let listing_path_str = listing_path.to_string_lossy().to_string();
         match workspace_tools::list_files_filtered(
             workspace_root,
@@ -1729,11 +1855,11 @@ fn resolve_intercepted_move_path(
     cwd: &Path,
     intercept: &command::InterceptedMovePathRequest,
 ) -> Result<ResolvedMovePathIntercept, String> {
-    let from = workspace_tools::resolve_write_path_from_cwd(workspace_root, cwd, &intercept.from)
-        .map_err(|e| format!("code: PATH_OUTSIDE_WRITE_ROOTS\nmessage: {e}"))?;
+    let from = command::resolve_command_path(workspace_root, cwd, Some(&intercept.from))
+        .map_err(|e| format!("code: PATH_OUTSIDE_WORKSPACE\nmessage: {e}"))?;
     let destination_operand =
-        workspace_tools::resolve_write_path_from_cwd(workspace_root, cwd, &intercept.to)
-            .map_err(|e| format!("code: PATH_OUTSIDE_WRITE_ROOTS\nmessage: {e}"))?;
+        command::resolve_command_path(workspace_root, cwd, Some(&intercept.to))
+            .map_err(|e| format!("code: PATH_OUTSIDE_WORKSPACE\nmessage: {e}"))?;
 
     let source_meta = std::fs::symlink_metadata(&from)
         .map_err(|_| format!("Source path not found: {}", from.display()))?;
@@ -2033,6 +2159,13 @@ fn tool_error_response(req: &JsonRpcRequest, text: String) -> JsonRpcResponse {
     tool_response(req, text, None, true)
 }
 
+pub(crate) fn catdesk_instruction_model_error(
+    req: &JsonRpcRequest,
+    message: &str,
+) -> JsonRpcResponse {
+    tool_error_response(req, message.into())
+}
+
 fn catdesk_instruction_required_widget_payload(req: &JsonRpcRequest) -> Value {
     let tool_name = tool_name_from_request(req);
     let mut payload = base_widget_payload("tool_call", &tool_name, "failed", Some(&tool_name));
@@ -2046,7 +2179,7 @@ fn catdesk_instruction_required_widget_payload(req: &JsonRpcRequest) -> Value {
     Value::Object(payload)
 }
 
-fn catdesk_instruction_required_response_with_show_detail_mode(
+pub(crate) fn catdesk_instruction_required_response_with_show_detail_mode(
     req: &JsonRpcRequest,
     show_detail_mode: ShowDetailMode,
 ) -> JsonRpcResponse {
@@ -2268,6 +2401,7 @@ fn catdesk_instruction_text(
     mode: Mode,
     tool_mode: ToolMode,
     handoff_enabled: bool,
+    tools: &[Value],
 ) -> std::io::Result<String> {
     let mut lines: Vec<String> = r#"CatDesk usage instructions
 
@@ -2286,6 +2420,19 @@ Always specify the branch explicitly when using `git push`."#
         .lines()
         .map(str::to_string)
         .collect();
+
+    lines.push(format!(
+        "This ChatGPT session is routed to CatDesk workspace `{workspace_root}`. Keep all workspace file and command operations inside this workspace."
+    ));
+
+    let tool_names = tools
+        .iter()
+        .filter_map(|tool| tool.get("name").and_then(Value::as_str))
+        .collect::<Vec<_>>();
+    lines.push(format!(
+        "Available CatDesk tools in this workspace: {}. Do not use CatDesk tools absent from this list.",
+        tool_names.join(", ")
+    ));
 
     if mode.computer_enabled() {
         lines.push("Use read to read files and search to search the workspace. Name every file you need in one read call.".to_string());
@@ -2315,13 +2462,6 @@ Always specify the branch explicitly when using `git push`."#
         }
     }
 
-    if mode.browser_enabled() {
-        lines.push(
-            "For browser tasks, prefer the dedicated browser and DevTools tools exposed by the server."
-                .to_string(),
-        );
-    }
-
     if mode.computer_enabled() && tool_mode.run_command_enabled() {
         lines.push(
             "Use run_command only as a last resort when the available dedicated tools cannot complete the operation, and keep it for short commands that should finish quickly."
@@ -2349,18 +2489,13 @@ Always specify the branch explicitly when using `git push`."#
     Ok(lines.join("\n"))
 }
 
-fn catdesk_instruction_structured(
-    workspace_root: &str,
-    mode: Mode,
-    tool_mode: ToolMode,
-    handoff_enabled: bool,
-) -> std::io::Result<Value> {
-    let instruction_text =
-        catdesk_instruction_text(workspace_root, mode, tool_mode, handoff_enabled)?;
-    Ok(json!({
+fn catdesk_instruction_structured(workspace_root: &str, instruction_text: &str) -> Value {
+    json!({
         "toolName": "catdesk_instruction",
+        "success": true,
         "instructionText": instruction_text,
-    }))
+        "workspaceRoot": workspace_root,
+    })
 }
 
 fn catdesk_instruction_widget_payload_with_cards(
@@ -2401,6 +2536,7 @@ fn catdesk_instruction_widget_payload_with_cards(
     }
     payload_obj.insert("tokenStatsLayoutUrl".to_string(), json!(""));
     payload_obj.insert("showDetailModeUrl".to_string(), json!(""));
+    payload_obj.insert("binagotchyPartnerUrl".to_string(), json!(""));
     payload_obj.insert("configPath".to_string(), json!(config_path));
     payload_obj.insert("configPathDisplay".to_string(), json!(config_path_display));
     payload_obj.insert("binagotchyPath".to_string(), json!(binagotchy_path));
@@ -2433,17 +2569,25 @@ fn catdesk_instruction_widget_payload(
     )
 }
 
-fn handle_catdesk_instruction_with_show_detail_mode(
+async fn handle_catdesk_instruction_with_show_detail_mode(
     req: &JsonRpcRequest,
     workspace_root: &str,
     mascot_seed: u64,
     mode: Mode,
     tool_mode: ToolMode,
     handoff_enabled: bool,
+    devtools: &Option<Arc<Mutex<DevtoolsBridge>>>,
     show_detail_mode: ShowDetailMode,
 ) -> JsonRpcResponse {
-    let instruction_text =
-        match catdesk_instruction_text(workspace_root, mode, tool_mode, handoff_enabled) {
+    let browser_tools = match devtools {
+        Some(bridge) if mode.browser_enabled() => instruction_browser_tools(bridge).await,
+        _ => None,
+    };
+    let browser_unverified =
+        mode.browser_enabled() && devtools.is_some() && browser_tools.is_none();
+    let tools = worker_tool_descriptors(mode, tool_mode, handoff_enabled, browser_tools);
+    let mut instruction_text =
+        match catdesk_instruction_text(workspace_root, mode, tool_mode, handoff_enabled, &tools) {
             Ok(value) => value,
             Err(error) => {
                 return tool_error_response(
@@ -2452,16 +2596,12 @@ fn handle_catdesk_instruction_with_show_detail_mode(
                 );
             }
         };
-    let structured =
-        match catdesk_instruction_structured(workspace_root, mode, tool_mode, handoff_enabled) {
-            Ok(value) => value,
-            Err(error) => {
-                return tool_error_response(
-                    req,
-                    format!("Failed to resolve AGENTS.md configuration: {error}"),
-                );
-            }
-        };
+    if browser_unverified {
+        instruction_text.push_str(
+            "\nBrowser tool availability could not be verified. Read these instructions again before using browser tools.",
+        );
+    }
+    let structured = catdesk_instruction_structured(workspace_root, &instruction_text);
     let mut response = tool_success_response_with_structured(req, instruction_text, structured);
     if show_detail_mode == ShowDetailMode::Disable {
         return response;
@@ -2581,16 +2721,44 @@ fn widget_payload_meta_mut(result: &mut Value) -> Option<&mut Map<String, Value>
         .as_object_mut()
 }
 
+pub(crate) fn widget_token_usage(
+    input_tokens: u64,
+    output_tokens: u64,
+    total_tokens: u64,
+    estimate: crate::token_pricing::UsageEstimate,
+) -> Value {
+    json!({
+        "inputTokens": input_tokens,
+        "outputTokens": output_tokens,
+        "totalTokens": total_tokens,
+        "estimatedUsd": estimate.usd,
+        "unpricedTokens": estimate.unpriced_tokens,
+    })
+}
+
 fn attach_turn_token_usage(result: &mut Value, usage: &TokenUsage) {
+    use crate::token_pricing::UsageEstimate;
     if let Some(widget_payload) = widget_payload_meta_mut(result) {
+        // The worker replaces these estimates after it attributes the call.
+        // A Router rejection still has token counts but no verified price.
         widget_payload.insert(
             "turnTokenUsage".to_string(),
-            json!({
-                "inputTokens": usage.tool_input_tokens,
-                "outputTokens": usage.tool_output_tokens,
-                "totalTokens": usage.total_tokens,
-            }),
+            widget_token_usage(
+                usage.tool_input_tokens,
+                usage.tool_output_tokens,
+                usage.total_tokens,
+                UsageEstimate::from_tool_tokens(
+                    None,
+                    usage.tool_input_tokens,
+                    usage.tool_output_tokens,
+                ),
+            ),
         );
+        widget_payload.insert(
+            "historyTurnTokenUsage".to_string(),
+            widget_token_usage(0, 0, 0, UsageEstimate::default()),
+        );
+        widget_payload.insert("historyToolCallCount".to_string(), json!(0));
     }
 }
 
@@ -2640,20 +2808,6 @@ fn ensure_tool_descriptor_widget_template_with_show_detail_mode(
         .entry("_meta".to_string())
         .or_insert_with(|| json!({}));
     ensure_output_template_meta_with_uri(meta_value, &resource_uri);
-
-    if name == "catdesk_instruction" {
-        if let Some(meta_obj) = meta_value.as_object_mut() {
-            meta_obj.insert(
-                "openai/ui".to_string(),
-                json!({
-                    "entrypoints": [
-                        { "type": "global" },
-                        { "type": "thread" }
-                    ]
-                }),
-            );
-        }
-    }
 }
 
 fn extract_tool_result_text(result: &Value) -> String {
@@ -3371,7 +3525,7 @@ fn change_scope_for_request(req: &JsonRpcRequest, workspace_root: &str) -> Chang
     let arguments = tool_arguments(req);
 
     let resolve = |path: Option<&str>| {
-        path.and_then(|value| workspace_tools::resolve_read_path(workspace_root, Some(value)).ok())
+        path.and_then(|value| command::resolve_workspace_path(workspace_root, Some(value)).ok())
     };
 
     match tool_name.as_str() {
@@ -3392,7 +3546,7 @@ fn change_scope_for_request(req: &JsonRpcRequest, workspace_root: &str) -> Chang
             }
 
             if let Some(intercept) = command::detect_move_path_intercept(command_text) {
-                let Ok(cwd) = workspace_tools::resolve_read_path(
+                let Ok(cwd) = command::resolve_workspace_path(
                     workspace_root,
                     arguments.get("cwd").and_then(Value::as_str),
                 ) else {
@@ -3408,7 +3562,7 @@ fn change_scope_for_request(req: &JsonRpcRequest, workspace_root: &str) -> Chang
                 ]);
             }
 
-            workspace_tools::resolve_read_path(
+            command::resolve_workspace_path(
                 workspace_root,
                 arguments.get("cwd").and_then(Value::as_str),
             )
@@ -3440,15 +3594,29 @@ fn tool_is_read_only(tool: &Value) -> bool {
         .unwrap_or(false)
 }
 
+async fn instruction_browser_tools(bridge: &Arc<Mutex<DevtoolsBridge>>) -> Option<Vec<Value>> {
+    // Leave a busy bridge alone and never cancel an in-flight stdio request.
+    let mut bridge = bridge.clone().try_lock_owned().ok()?;
+    let request = tokio::spawn(async move { fetch_devtools_tools_locked(&mut bridge).await });
+    tokio::time::timeout(std::time::Duration::from_secs(2), request)
+        .await
+        .ok()?
+        .ok()?
+}
+
 async fn fetch_devtools_tools(bridge: &Arc<Mutex<DevtoolsBridge>>) -> Option<Vec<Value>> {
+    let mut bridge = bridge.lock().await;
+    fetch_devtools_tools_locked(&mut bridge).await
+}
+
+async fn fetch_devtools_tools_locked(bridge: &mut DevtoolsBridge) -> Option<Vec<Value>> {
     let list_req = json!({
         "jsonrpc": "2.0",
         "id": "dt-tools-list",
         "method": "tools/list",
         "params": {}
     });
-    let mut b = bridge.lock().await;
-    let resp = b.request(&list_req).await.ok()?;
+    let resp = bridge.request(&list_req).await.ok()?;
     let dt_tools = resp
         .get("result")
         .and_then(|r| r.get("tools"))
@@ -3752,7 +3920,11 @@ fn handle_edit_file(req: &JsonRpcRequest, workspace_root: &str) -> JsonRpcRespon
     }
 }
 
-fn handle_search_text(req: &JsonRpcRequest, workspace_root: &str) -> JsonRpcResponse {
+async fn handle_search_text(
+    req: &JsonRpcRequest,
+    workspace_root: &str,
+    tool_mode: ToolMode,
+) -> JsonRpcResponse {
     let arguments = tool_arguments(req);
     let pattern = match required_string_argument(&arguments, "pattern") {
         Ok(value) => value,
@@ -3805,9 +3977,9 @@ fn handle_search_text(req: &JsonRpcRequest, workspace_root: &str) -> JsonRpcResp
     match workspace_tools::search_text(
         workspace_root,
         workspace_tools::SearchTextOptions {
-            pattern,
-            path,
-            glob,
+            pattern: pattern.to_owned(),
+            path: path.map(str::to_owned),
+            glob: glob.map(str::to_owned),
             fixed_strings,
             case_insensitive,
             context,
@@ -3818,7 +3990,9 @@ fn handle_search_text(req: &JsonRpcRequest, workspace_root: &str) -> JsonRpcResp
             include_hidden,
             no_ignore,
         },
-    ) {
+    )
+    .await
+    {
         Ok(output) => tool_success_response_with_structured(
             req,
             output.render_text(),
@@ -3834,8 +4008,20 @@ fn handle_search_text(req: &JsonRpcRequest, workspace_root: &str) -> JsonRpcResp
                 "searchResults": output.results,
             }),
         ),
-        Err(e) => tool_error_response(req, e),
+        Err(workspace_tools::SearchTextError::TimedOut) => search_timeout_response(req, tool_mode),
+        Err(workspace_tools::SearchTextError::Failed(message)) => tool_error_response(req, message),
     }
+}
+
+fn search_timeout_response(req: &JsonRpcRequest, tool_mode: ToolMode) -> JsonRpcResponse {
+    let mut message = format!(
+        "Search timed out after {} seconds. Narrow path or add a more specific glob and retry.",
+        workspace_tools::SEARCH_TIMEOUT.as_secs()
+    );
+    if tool_mode.run_command_enabled() {
+        message.push_str(" For a long-running search, use start_command, then poll_command.");
+    }
+    tool_error_response(req, message)
 }
 
 fn required_string_argument<'a>(arguments: &'a Value, name: &str) -> Result<&'a str, String> {
@@ -3946,6 +4132,66 @@ fn handle_delete_path(req: &JsonRpcRequest, workspace_root: &str) -> JsonRpcResp
 mod tests {
     use super::*;
     use uuid::Uuid;
+
+    #[tokio::test]
+    async fn computer_only_worker_rejects_browser_tool() {
+        let req = tool_call_request("navigate_page", json!({"url":"https://example.com"}));
+        let response = handle_tools_call(
+            &req,
+            ".",
+            1,
+            Mode::Computer,
+            ToolMode::MultiTools,
+            false,
+            &CommandJobManager::new(),
+            &None,
+        )
+        .await;
+        assert_eq!(
+            response
+                .result
+                .as_ref()
+                .and_then(|r| r.get("isError"))
+                .and_then(Value::as_bool),
+            Some(true)
+        );
+    }
+
+    #[tokio::test]
+    async fn router_catalog_is_fixed_without_any_workers() {
+        let browser_tools = vec![
+            json!({"name":"navigate_page","inputSchema":{"type":"object"}}),
+            json!({"name":"take_screenshot","inputSchema":{"type":"object"}}),
+        ];
+        let response = router_tool_catalog_with_browser_tools(
+            Some(json!("catalog-test")),
+            browser_tools,
+            ShowDetailMode::Expanded,
+        )
+        .await;
+        let tools = response
+            .result
+            .as_ref()
+            .unwrap()
+            .get("tools")
+            .unwrap()
+            .as_array()
+            .unwrap();
+        let names: std::collections::HashSet<&str> = tools
+            .iter()
+            .filter_map(|tool| tool.get("name").and_then(Value::as_str))
+            .collect();
+        assert!(names.contains("catdesk_instruction"));
+        assert!(names.contains("run_command"));
+        assert!(names.contains("navigate_page"));
+        assert!(names.contains("take_screenshot"));
+        assert_eq!(
+            names.len(),
+            tools.len(),
+            "catalog must not duplicate tool names"
+        );
+        assert!(tools.iter().all(|tool| tool.get("inputSchema").is_some()));
+    }
 
     fn resources_list_request() -> JsonRpcRequest {
         JsonRpcRequest {
@@ -4794,6 +5040,7 @@ mod tests {
         for (tool_name, field) in [
             ("run_command", "stdout"),
             ("catdesk_instruction", "instructionText"),
+            ("catdesk_instruction", "workspaceRoot"),
             ("read", "files"),
             ("search", "searchResults"),
             ("write", "bytesWritten"),
@@ -4853,46 +5100,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn catdesk_instruction_exposes_openai_global_and_thread_entrypoints() {
-        let req = JsonRpcRequest {
-            jsonrpc: "2.0".into(),
-            id: Some(json!("req-tools-list")),
-            method: "tools/list".into(),
-            params: json!({}),
-        };
-
-        let response = handle_tools_list(&req, Mode::Both, ToolMode::MultiTools, &None).await;
-        let tools = response
-            .result
-            .as_ref()
-            .and_then(|result| result.get("tools"))
-            .and_then(Value::as_array)
-            .expect("missing tools");
-        let instruction = tools
-            .iter()
-            .find(|tool| tool.get("name").and_then(Value::as_str) == Some("catdesk_instruction"))
-            .expect("missing catdesk_instruction");
-
-        let entrypoints = instruction
-            .get("_meta")
-            .and_then(|meta| meta.get("openai/ui"))
-            .and_then(|ui| ui.get("entrypoints"))
-            .and_then(Value::as_array)
-            .expect("missing openai/ui entrypoints");
-
-        assert!(
-            entrypoints
-                .iter()
-                .any(|entry| entry.get("type").and_then(Value::as_str) == Some("global"))
-        );
-        assert!(
-            entrypoints
-                .iter()
-                .any(|entry| entry.get("type").and_then(Value::as_str) == Some("thread"))
-        );
-    }
-
-    #[tokio::test]
     async fn browser_only_tools_list_exposes_required_catdesk_instruction() {
         let req = JsonRpcRequest {
             jsonrpc: "2.0".into(),
@@ -4919,6 +5126,10 @@ mod tests {
                 .get("description")
                 .and_then(Value::as_str)
                 .is_some_and(|description| description.contains("must call this tool successfully"))
+        );
+        assert_eq!(
+            instruction["inputSchema"],
+            crate::instruction_model::input_schema()
         );
     }
 
@@ -5079,22 +5290,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn mcp_app_widget_lifecycle_and_standard_tool_result_metadata_are_wired() {
-        assert!(CATDESK_WIDGET_HTML.contains("method: \"ui/initialize\""));
-        assert!(CATDESK_WIDGET_HTML.contains("protocolVersion: \"2026-01-26\""));
-        assert!(CATDESK_WIDGET_HTML.contains("method: \"ui/notifications/initialized\""));
-        assert!(CATDESK_WIDGET_HTML.contains("function toolResultMetadataFromMessage(message)"));
-        assert!(CATDESK_WIDGET_HTML.contains("var toolResult = message.params;"));
-        assert!(CATDESK_WIDGET_HTML.contains("? toolResult._meta : null;"));
-        assert!(
-            CATDESK_WIDGET_HTML
-                .contains("var toolResponseMetadata = toolResultMetadataFromMessage(message);")
-        );
-        assert!(CATDESK_WIDGET_HTML.contains("applyPayload(toolResponseMetadata);"));
-        assert!(CATDESK_WIDGET_HTML.contains("window.openai.toolResponseMetadata || null;"));
-    }
-
     #[tokio::test]
     async fn browser_only_mode_can_call_catdesk_instruction() {
         let workspace_root = std::env::temp_dir().join(format!(
@@ -5103,7 +5298,10 @@ mod tests {
         ));
         std::fs::create_dir_all(&workspace_root).expect("create workspace");
         let workspace_root_str = workspace_root.to_string_lossy().into_owned();
-        let req = tool_call_request("catdesk_instruction", json!({}));
+        let req = tool_call_request(
+            "catdesk_instruction",
+            json!({"model_id": "unknown", "variant": "unknown", "environment": "chat"}),
+        );
 
         let response = handle_tools_call(
             &req,
@@ -5351,6 +5549,30 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(workspace_root);
+    }
+
+    #[test]
+    fn search_timeout_reports_an_error_with_mode_appropriate_guidance() {
+        let req = tool_call_request("search", json!({ "pattern": "needle" }));
+        for (tool_mode, has_command_access) in
+            [(ToolMode::ReadOnly, false), (ToolMode::MultiTools, true)]
+        {
+            let response = search_timeout_response(&req, tool_mode);
+            let result = response.result.as_ref().expect("missing timeout result");
+            let message = result_text(&response);
+            assert_eq!(result.get("isError").and_then(Value::as_bool), Some(true));
+            assert_eq!(content_text(&response), message);
+            assert!(message.starts_with("Search timed out after 5 seconds."));
+            assert!(message.contains("Narrow path or add a more specific glob"));
+            assert_eq!(message.contains("start_command"), has_command_access);
+            assert_eq!(message.contains("poll_command"), has_command_access);
+            assert!(
+                result
+                    .get("structuredContent")
+                    .and_then(|structured| structured.get("matchCount"))
+                    .is_none()
+            );
+        }
     }
 
     #[tokio::test]
@@ -5804,9 +6026,14 @@ mod tests {
             handoff::handoff_search_prefix(&workspace_root_str).expect("handoff search prefix");
         let filename = handoff::handoff_filename(&workspace_root_str).expect("handoff filename");
 
-        let instruction =
-            catdesk_instruction_text(&workspace_root_str, Mode::Both, ToolMode::MultiTools, true)
-                .expect("build instruction");
+        let instruction = catdesk_instruction_text(
+            &workspace_root_str,
+            Mode::Both,
+            ToolMode::MultiTools,
+            true,
+            &[],
+        )
+        .expect("build instruction");
         assert!(instruction.contains("files.search"));
         assert!(instruction.contains("persistent ChatGPT Library"));
         assert!(instruction.contains(&search_prefix));
@@ -5825,9 +6052,14 @@ mod tests {
 
     #[test]
     fn catdesk_instruction_omits_library_guidance_when_handoff_is_disabled() {
-        let instruction =
-            catdesk_instruction_text("/tmp/workspace", Mode::Both, ToolMode::MultiTools, false)
-                .expect("build instruction");
+        let instruction = catdesk_instruction_text(
+            "/tmp/workspace",
+            Mode::Both,
+            ToolMode::MultiTools,
+            false,
+            &[],
+        )
+        .expect("build instruction");
         assert!(!instruction.contains("persistent ChatGPT Library"));
         assert!(!instruction.contains("Library Search must be enabled"));
         assert!(!instruction.contains("use create_handoff"));
@@ -5835,9 +6067,14 @@ mod tests {
 
     #[test]
     fn catdesk_instruction_tells_agents_not_to_write_catdesk_trailers() {
-        let instruction =
-            catdesk_instruction_text("/tmp/workspace", Mode::Both, ToolMode::MultiTools, false)
-                .expect("build instruction");
+        let instruction = catdesk_instruction_text(
+            "/tmp/workspace",
+            Mode::Both,
+            ToolMode::MultiTools,
+            false,
+            &[],
+        )
+        .expect("build instruction");
         assert!(instruction.contains("Do not manually add CatDesk co-author attribution"));
         assert!(instruction.contains("CatDesk manages that automatically"));
     }
@@ -6328,7 +6565,10 @@ mod tests {
             std::env::temp_dir().join(format!("catdesk-mcp-instruction-{}", Uuid::new_v4()));
         std::fs::create_dir_all(&workspace_root).expect("create workspace");
 
-        let req = tool_call_request("catdesk_instruction", json!({}));
+        let req = tool_call_request(
+            "catdesk_instruction",
+            json!({"model_id": "unknown", "variant": "unknown", "environment": "chat"}),
+        );
         let workspace_root_str = workspace_root.to_string_lossy().into_owned();
         let response = handle_tools_call(
             &req,
@@ -6355,6 +6595,10 @@ mod tests {
                 .is_some()
         );
         assert_eq!(
+            structured.get("workspaceRoot").and_then(Value::as_str),
+            Some(workspace_root_str.as_str())
+        );
+        assert_eq!(
             response
                 .result
                 .as_ref()
@@ -6368,27 +6612,44 @@ mod tests {
         let _ = std::fs::remove_dir_all(workspace_root);
     }
 
-    #[test]
-    fn catdesk_instruction_disable_skips_dedicated_widget_payload() {
+    #[tokio::test]
+    async fn catdesk_instruction_disable_skips_dedicated_widget_payload() {
         let workspace_root = std::env::temp_dir().join(format!(
             "catdesk-mcp-instruction-disable-{}",
             Uuid::new_v4()
         ));
         std::fs::create_dir_all(&workspace_root).expect("create workspace");
         let workspace_root_str = workspace_root.to_string_lossy().into_owned();
-        let req = tool_call_request("catdesk_instruction", json!({}));
+        let req = tool_call_request(
+            "catdesk_instruction",
+            json!({"model_id": "unknown", "variant": "unknown", "environment": "chat"}),
+        );
 
         let response = handle_catdesk_instruction_with_show_detail_mode(
             &req,
             &workspace_root_str,
             1,
             Mode::Both,
-            ToolMode::MultiTools,
-            true,
+            ToolMode::ReadOnly,
+            false,
+            &None,
             ShowDetailMode::Disable,
-        );
+        )
+        .await;
 
-        assert!(result_text(&response).contains("CatDesk usage instructions"));
+        let instruction = result_text(&response);
+        assert!(instruction.contains("CatDesk usage instructions"));
+        assert!(instruction.contains(
+            "Available CatDesk tools in this workspace: catdesk_instruction, read, search."
+        ));
+        assert_eq!(
+            response
+                .result
+                .as_ref()
+                .and_then(|result| result.pointer("/structuredContent/success"))
+                .and_then(Value::as_bool),
+            Some(true)
+        );
         assert!(
             response
                 .result
@@ -7214,7 +7475,7 @@ hello world"
     #[test]
     fn widget_resource_uri_includes_revision_for_cache_busting() {
         let uri = current_widget_resource_uri_for_tool("catdesk_instruction");
-        assert!(uri.contains("widgetRevision=6"));
+        assert!(uri.contains("widgetRevision=8"));
         assert!(uri.contains("toolName=catdesk_instruction"));
     }
 
@@ -7404,13 +7665,7 @@ hello world"
 
     #[test]
     fn catdesk_instruction_puts_binagotchy_cards_in_meta_only() {
-        let structured = catdesk_instruction_structured(
-            "/tmp/workspace",
-            Mode::Both,
-            ToolMode::MultiTools,
-            true,
-        )
-        .expect("structured payload");
+        let structured = catdesk_instruction_structured("/tmp/workspace", "Usage instructions");
         let widget_payload = catdesk_instruction_widget_payload_with_cards(
             "/tmp/workspace",
             1,
@@ -7433,6 +7688,10 @@ hello world"
                 .get("instructionText")
                 .and_then(Value::as_str)
                 .is_some()
+        );
+        assert_eq!(
+            structured.get("workspaceRoot").and_then(Value::as_str),
+            Some("/tmp/workspace")
         );
         assert!(structured.get("workspacePath").is_none());
         assert!(structured.get("agentsPath").is_none());

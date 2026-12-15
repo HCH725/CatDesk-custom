@@ -4,7 +4,7 @@ use std::process::Stdio;
 use std::time::Instant;
 
 use tokio::io::{AsyncRead, AsyncReadExt};
-use tokio::process::{Child, ChildStderr, ChildStdout, Command};
+use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command};
 use tokio::time::{Duration, timeout};
 
 const READ_CHUNK_BYTES: usize = 8 * 1024;
@@ -21,7 +21,7 @@ pub struct ProcessRunResult {
     pub stderr_truncated: bool,
 }
 
-/// A spawned shell process owned by CatDesk.
+/// A spawned process owned by CatDesk.
 ///
 /// Dropping this value is intentionally destructive: if the command is still
 /// alive, CatDesk terminates the process tree. This is what keeps a cancelled
@@ -35,6 +35,10 @@ pub struct SpawnedProcess {
 }
 
 impl SpawnedProcess {
+    pub(crate) fn take_stdin(&mut self) -> Option<ChildStdin> {
+        self.child.stdin.take()
+    }
+
     pub fn take_stdout(&mut self) -> Option<ChildStdout> {
         self.stdout.take()
     }
@@ -317,8 +321,8 @@ fn terminate_process_tree(pid: u32) {
         Ok(value) => value,
         Err(_) => return,
     };
-    // The shell is placed in its own process group at spawn time. A negative
-    // PID targets the complete process group, including compiler descendants.
+    // The root is placed in its own process group at spawn time. A negative
+    // PID targets the complete process group, including descendants.
     unsafe {
         let _ = libc::kill(-pgid, libc::SIGKILL);
     }
@@ -362,7 +366,17 @@ fn shell_command(
         })
     }
 
-    #[cfg(all(not(windows), not(target_os = "linux")))]
+    #[cfg(target_os = "macos")]
+    {
+        let (command, runtime) =
+            crate::macos_codex::prepare(command, workspace_root, cwd, sandbox_enabled)?;
+        Ok(PreparedShellCommand {
+            command,
+            cleanup_dir: Some(runtime),
+        })
+    }
+
+    #[cfg(all(not(windows), not(target_os = "linux"), not(target_os = "macos")))]
     {
         let _ = workspace_root;
         let _ = cwd;
@@ -399,10 +413,20 @@ fn spawn_prepared_shell_command(
     cwd: &Path,
 ) -> io::Result<SpawnedProcess> {
     let mut shell = prepared.command;
-    let mut cleanup_dir = prepared.cleanup_dir;
-    shell
-        .current_dir(cwd)
-        .stdin(Stdio::null())
+    shell.current_dir(cwd).stdin(Stdio::null());
+    spawn_owned_command(shell, prepared.cleanup_dir)
+}
+
+pub(crate) fn spawn_command_with_input(mut command: Command) -> io::Result<SpawnedProcess> {
+    command.stdin(Stdio::piped());
+    spawn_owned_command(command, None)
+}
+
+fn spawn_owned_command(
+    mut command: Command,
+    mut cleanup_dir: Option<PathBuf>,
+) -> io::Result<SpawnedProcess> {
+    command
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
@@ -410,17 +434,17 @@ fn spawn_prepared_shell_command(
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
-        shell.as_std_mut().process_group(0);
+        command.as_std_mut().process_group(0);
     }
 
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         use windows_sys::Win32::System::Threading::CREATE_SUSPENDED;
-        shell.as_std_mut().creation_flags(CREATE_SUSPENDED);
+        command.as_std_mut().creation_flags(CREATE_SUSPENDED);
     }
 
-    let mut child = match shell.spawn() {
+    let mut child = match command.spawn() {
         Ok(child) => child,
         Err(error) => {
             if let Some(path) = cleanup_dir.take() {
@@ -920,5 +944,23 @@ mod tests {
             "dropped command future left the process alive"
         );
         let _ = std::fs::remove_dir_all(root);
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod macos_candidate_boundary_tests {
+    use super::*;
+
+    #[test]
+    fn missing_or_disabled_workspace_scope_does_not_build_a_raw_shell() {
+        let approved_fixture = std::env::current_dir().unwrap();
+        assert!(
+            shell_command("printf synthetic", &approved_fixture, &approved_fixture, false).is_err(),
+            "a disabled sandbox must not fall back to bash on macOS"
+        );
+        assert!(
+            shell_command("printf synthetic", Path::new("/"), Path::new("/"), true).is_err(),
+            "the filesystem root must never become a project shell scope"
+        );
     }
 }

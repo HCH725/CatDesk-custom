@@ -1,0 +1,2 @@
+# Same WebSocket interface used by the Hermes native Gateway client.
+websockets>=15,<17

@@ -2,13 +2,16 @@ use crate::command;
 use globset::{Glob, GlobSet, GlobSetBuilder};
 use ignore::WalkBuilder;
 use regex::{Regex, RegexBuilder};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::fs;
-use std::io::{BufRead, BufReader, Read};
+use std::io::{self, BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command as ProcessCommand, Stdio};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::process::Command as TokioCommand;
+use tokio::time::{Duration, Instant, timeout, timeout_at};
 
 /// Per-file cap; MAX_READ_BATCH_BYTES caps the whole batch.
 const MAX_READ_BYTES: usize = 512 * 1024;
@@ -20,6 +23,9 @@ const HARD_LIST_LIMIT: usize = 1000;
 const DEFAULT_SEARCH_LIMIT: usize = 100;
 const HARD_SEARCH_LIMIT: usize = 500;
 const HARD_SEARCH_CONTEXT_LINES: usize = 20;
+pub(crate) const SEARCH_TIMEOUT: Duration = Duration::from_secs(5);
+pub(crate) const SEARCH_WORKER_ARG: &str = "--internal-search-worker";
+const SEARCH_WORKER_RESPONSE_PREFIX: &[u8] = b"search-result ";
 
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -75,7 +81,7 @@ struct ReadFileOutput {
     truncated: bool,
 }
 
-#[derive(Clone, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SearchTextEntry {
     pub path: String,
@@ -84,7 +90,7 @@ pub struct SearchTextEntry {
     pub is_context: bool,
 }
 
-#[derive(Clone, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SearchTextOutput {
     pub pattern: String,
@@ -128,10 +134,11 @@ impl SearchTextOutput {
     }
 }
 
-pub struct SearchTextOptions<'a> {
-    pub pattern: &'a str,
-    pub path: Option<&'a str>,
-    pub glob: Option<&'a str>,
+#[derive(Deserialize, Serialize)]
+pub struct SearchTextOptions {
+    pub pattern: String,
+    pub path: Option<String>,
+    pub glob: Option<String>,
     pub fixed_strings: bool,
     pub case_insensitive: bool,
     pub context: Option<usize>,
@@ -155,6 +162,18 @@ struct ResolvedSearchTextOptions<'a> {
     max_matches_per_file: Option<usize>,
     include_hidden: bool,
     no_ignore: bool,
+}
+
+#[derive(Debug)]
+pub(crate) enum SearchTextError {
+    Failed(String),
+    TimedOut,
+}
+
+#[derive(Deserialize, Serialize)]
+struct SearchWorkerRequest {
+    workspace_root: String,
+    options: SearchTextOptions,
 }
 
 enum SearchBackendError {
@@ -239,92 +258,8 @@ fn safe_limit(value: Option<usize>, default_value: usize, hard_max: usize) -> us
     value.unwrap_or(default_value).clamp(1, hard_max)
 }
 
-fn canonicalize_for_boundary(path: &Path) -> Result<PathBuf, String> {
-    if let Ok(path) = path.canonicalize() {
-        return Ok(command::normalize_windows_verbatim_path(path));
-    }
-    let mut missing = Vec::new();
-    let mut current = path;
-    while let Some(parent) = current.parent() {
-        if fs::symlink_metadata(current).is_ok() {
-            return Err(format!("Path cannot be resolved: {}", current.display()));
-        }
-        let component = current
-            .components()
-            .next_back()
-            .ok_or_else(|| format!("Path cannot be resolved: {}", path.display()))?;
-        missing.push(component.as_os_str().to_os_string());
-        if let Ok(ancestor) = parent.canonicalize() {
-            let mut resolved = command::normalize_windows_verbatim_path(ancestor);
-            for component in missing.iter().rev() {
-                match Path::new(component).components().next() {
-                    Some(std::path::Component::ParentDir) => {
-                        resolved.pop();
-                    }
-                    Some(std::path::Component::CurDir) => {}
-                    _ => resolved.push(component),
-                }
-            }
-            return Ok(resolved);
-        }
-        current = parent;
-    }
-    Err(format!("Path cannot be resolved: {}", path.display()))
-}
-
-fn resolve_under_roots(workspace_root: &str, path: &Path, extra: &str) -> Result<PathBuf, String> {
-    let workspace = workspace_root_path(workspace_root)?;
-    let candidate = canonicalize_for_boundary(&workspace.join(path))?;
-    // ponytail: read the short OS path-list per call, not a root registry;
-    // cache canonical roots only if profiling shows this boundary is hot.
-    let allowed = candidate.starts_with(&workspace)
-        || std::env::var_os(extra).is_some_and(|value| {
-            std::env::split_paths(&value)
-                .filter(|root| root.is_absolute())
-                .filter_map(|root| root.canonicalize().ok())
-                .map(command::normalize_windows_verbatim_path)
-                .any(|root| candidate.starts_with(root))
-        });
-    if allowed {
-        Ok(candidate)
-    } else {
-        Err(format!(
-            "Path escapes configured {extra} roots: {}",
-            path.display()
-        ))
-    }
-}
-
 fn resolve_target_path(workspace_root: &str, path: &str) -> Result<PathBuf, String> {
-    resolve_under_roots(workspace_root, Path::new(path), "CATDESK_WRITE_ROOTS")
-}
-
-pub fn resolve_read_path(workspace_root: &str, path: Option<&str>) -> Result<PathBuf, String> {
-    resolve_under_roots(
-        workspace_root,
-        Path::new(path.unwrap_or(".")),
-        "CATDESK_READ_ROOTS",
-    )
-}
-
-pub fn resolve_read_path_from_cwd(
-    workspace_root: &str,
-    cwd: &Path,
-    path: Option<&str>,
-) -> Result<PathBuf, String> {
-    resolve_under_roots(
-        workspace_root,
-        &cwd.join(path.unwrap_or(".")),
-        "CATDESK_READ_ROOTS",
-    )
-}
-
-pub fn resolve_write_path_from_cwd(
-    workspace_root: &str,
-    cwd: &Path,
-    path: &str,
-) -> Result<PathBuf, String> {
-    resolve_under_roots(workspace_root, &cwd.join(path), "CATDESK_WRITE_ROOTS")
+    command::resolve_workspace_path(workspace_root, Some(path))
 }
 
 /// Planning and the read share this check so an unreadable path fails the same
@@ -342,7 +277,7 @@ fn readable_size(target: &Path) -> Result<u64, String> {
 
 fn read_file(workspace_root: &str, path: &str, budget: usize) -> Result<ReadFileOutput, String> {
     let root = workspace_root_path(workspace_root)?;
-    let target = resolve_read_path(workspace_root, Some(path))?;
+    let target = resolve_target_path(workspace_root, path)?;
     let size_bytes = readable_size(&target)?;
     let mut file =
         fs::File::open(&target).map_err(|error| format!("{error}: {}", target.display()))?;
@@ -448,7 +383,7 @@ struct PlannedRead {
 }
 
 fn plan_read(workspace_root: &str, path: &str) -> PlannedRead {
-    let resolved = resolve_read_path(workspace_root, Some(path));
+    let resolved = resolve_target_path(workspace_root, path);
     let target = resolved.as_ref().ok().cloned();
     let size_bytes = resolved.and_then(|target| readable_size(&target));
     match size_bytes {
@@ -632,7 +567,7 @@ pub fn list_files_filtered(
     filter: command::FileListingFilter,
 ) -> Result<ListFilesOutput, String> {
     let root = workspace_root_path(workspace_root)?;
-    let start = resolve_read_path(workspace_root, path)?;
+    let start = command::resolve_workspace_path(workspace_root, path)?;
     if !start.exists() {
         return Err(format!("Path not found: {}", start.display()));
     }
@@ -733,16 +668,143 @@ pub fn list_files_filtered(
     })
 }
 
-pub fn search_text(
+pub(crate) async fn search_text(
     workspace_root: &str,
-    options: SearchTextOptions<'_>,
+    options: SearchTextOptions,
+) -> Result<SearchTextOutput, SearchTextError> {
+    let deadline = Instant::now() + SEARCH_TIMEOUT;
+    let command =
+        search_worker_command().map_err(|error| SearchTextError::Failed(error.to_string()))?;
+    let request = SearchWorkerRequest {
+        workspace_root: workspace_root.to_owned(),
+        options,
+    };
+    run_search_with_deadline(command, request, deadline).await
+}
+
+fn search_worker_command() -> io::Result<TokioCommand> {
+    let mut command = TokioCommand::new(std::env::current_exe()?);
+    #[cfg(not(test))]
+    command.arg(SEARCH_WORKER_ARG);
+    #[cfg(test)]
+    command
+        .args([
+            "--ignored",
+            "--exact",
+            "workspace_tools::tests::search_worker_subprocess_entry",
+            "--nocapture",
+        ])
+        .env("CATDESK_TEST_SEARCH_WORKER", "1");
+    Ok(command)
+}
+
+async fn stop_search_worker(process: &mut crate::process_runner::SpawnedProcess) {
+    process.terminate_tree().await;
+    // An uninterruptible filesystem call can delay process exit even after a
+    // kill is sent. Do not make the request wait indefinitely to reap it.
+    let _ = timeout(Duration::from_millis(100), process.wait()).await;
+}
+
+async fn run_search_with_deadline(
+    command: TokioCommand,
+    request: SearchWorkerRequest,
+    deadline: Instant,
+) -> Result<SearchTextOutput, SearchTextError> {
+    let request =
+        serde_json::to_vec(&request).map_err(|error| SearchTextError::Failed(error.to_string()))?;
+    if Instant::now() >= deadline {
+        return Err(SearchTextError::TimedOut);
+    }
+    let mut process = crate::process_runner::spawn_command_with_input(command)
+        .map_err(|error| SearchTextError::Failed(format!("Could not start search: {error}")))?;
+    let mut stdin = process
+        .take_stdin()
+        .ok_or_else(|| SearchTextError::Failed("Could not open search input".into()))?;
+    let mut stdout = process
+        .take_stdout()
+        .ok_or_else(|| SearchTextError::Failed("Could not open search output".into()))?;
+    let mut stderr = process
+        .take_stderr()
+        .ok_or_else(|| SearchTextError::Failed("Could not open search diagnostics".into()))?;
+    let mut response = Vec::new();
+    let mut diagnostics = Vec::new();
+
+    // Keep ownership outside the timed future so a timeout can stop the worker
+    // and any rg or grep process it launched. Read both pipes concurrently.
+    let status = match timeout_at(deadline, async {
+        let (_, _, _, status) = tokio::try_join!(
+            async move {
+                stdin.write_all(&request).await?;
+                drop(stdin);
+                Ok(())
+            },
+            stdout.read_to_end(&mut response),
+            stderr.read_to_end(&mut diagnostics),
+            process.wait(),
+        )?;
+        Ok::<_, io::Error>(status)
+    })
+    .await
+    {
+        Ok(Ok(status)) => status,
+        Ok(Err(error)) => {
+            stop_search_worker(&mut process).await;
+            return Err(SearchTextError::Failed(format!(
+                "Search worker failed: {error}"
+            )));
+        }
+        Err(_) => {
+            stop_search_worker(&mut process).await;
+            return Err(SearchTextError::TimedOut);
+        }
+    };
+    process.disarm().await;
+    if !status.success() {
+        let diagnostic = String::from_utf8_lossy(&diagnostics);
+        return Err(SearchTextError::Failed(if diagnostic.trim().is_empty() {
+            format!("Search worker exited with {status}")
+        } else {
+            diagnostic.trim().to_string()
+        }));
+    }
+    let response = response
+        .split(|byte| *byte == b'\n')
+        .find_map(|line| line.strip_prefix(SEARCH_WORKER_RESPONSE_PREFIX))
+        .ok_or_else(|| SearchTextError::Failed("Missing search worker response".into()))?;
+    let output =
+        serde_json::from_slice::<Result<SearchTextOutput, String>>(response).map_err(|error| {
+            SearchTextError::Failed(format!("Invalid search worker response: {error}"))
+        })?;
+    if Instant::now() >= deadline {
+        return Err(SearchTextError::TimedOut);
+    }
+    output.map_err(SearchTextError::Failed)
+}
+
+pub(crate) fn run_search_worker() -> io::Result<()> {
+    use std::io::Write;
+
+    let request: SearchWorkerRequest =
+        serde_json::from_reader(io::stdin().lock()).map_err(io::Error::other)?;
+    let result = execute_search(&request.workspace_root, request.options);
+    let mut stdout = io::stdout().lock();
+    stdout.write_all(b"\n")?;
+    stdout.write_all(SEARCH_WORKER_RESPONSE_PREFIX)?;
+    serde_json::to_writer(&mut stdout, &result).map_err(io::Error::other)?;
+    stdout.write_all(b"\n")?;
+    stdout.flush()
+}
+
+fn execute_search(
+    workspace_root: &str,
+    options: SearchTextOptions,
 ) -> Result<SearchTextOutput, String> {
     if options.pattern.trim().is_empty() {
         return Err("Pattern must not be empty".into());
     }
 
     let root = workspace_root_path(workspace_root)?;
-    let start = resolve_read_path(workspace_root, options.path)?;
+    let start = command::resolve_workspace_path(workspace_root, options.path.as_deref())?;
     if !start.exists() {
         return Err(format!("Path not found: {}", start.display()));
     }
@@ -762,8 +824,11 @@ pub fn search_text(
         None => (options.before.unwrap_or(0), options.after.unwrap_or(0)),
     };
     let resolved = ResolvedSearchTextOptions {
-        pattern: options.pattern,
-        glob: options.glob.filter(|value| !value.trim().is_empty()),
+        pattern: &options.pattern,
+        glob: options
+            .glob
+            .as_deref()
+            .filter(|value| !value.trim().is_empty()),
         fixed_strings: options.fixed_strings,
         case_insensitive: options.case_insensitive,
         before,
@@ -1625,124 +1690,12 @@ mod tests {
         std::env::temp_dir().join(format!("catdesk-workspace-tools-{name}-{}", Uuid::new_v4()))
     }
 
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn extra_roots_keep_read_write_and_mcp_boundaries() {
-        use crate::command_jobs::CommandJobManager;
-        use crate::mcp::{JsonRpcRequest, handle_request_with_show_detail_mode};
-        use crate::state::{Mode, ShowDetailMode, ToolMode};
-        use serde_json::json;
-        use std::os::unix::fs::symlink;
-
-        let base = if std::env::var_os("CATDESK_THIN_TEST_CHILD").is_some() {
-            PathBuf::from(std::env::var_os("CATDESK_THIN_TEST_BASE").unwrap())
-        } else {
-            test_workspace("thin-roots")
-        };
-        let workspace = base.join("workspace");
-        let local_read = base.join("local-read");
-        let blocked = base.join("blocked");
-        let external = if std::env::var_os("CATDESK_THIN_TEST_CHILD").is_some() {
-            PathBuf::from(std::env::var_os("CATDESK_THIN_TEST_EXTERNAL").unwrap())
-        } else {
-            std::env::var_os("CATDESK_THIN_TEST_DRIVE")
-                .map(|drive| PathBuf::from(drive).join(format!(".catdesk-thin-{}", Uuid::new_v4())))
-                .unwrap_or_else(|| base.join("external"))
-        };
-
-        if std::env::var_os("CATDESK_THIN_TEST_CHILD").is_none() {
-            for root in [&workspace, &local_read, &blocked, &external] {
-                fs::create_dir_all(root).expect("create isolated fixture");
-            }
-            let output = ProcessCommand::new(std::env::current_exe().expect("test executable"))
-                .args([
-                    "--exact",
-                    "workspace_tools::tests::extra_roots_keep_read_write_and_mcp_boundaries",
-                ])
-                .env("CATDESK_THIN_TEST_CHILD", "1")
-                .env("CATDESK_THIN_TEST_BASE", &base)
-                .env("CATDESK_THIN_TEST_EXTERNAL", &external)
-                .env(
-                    "CATDESK_READ_ROOTS",
-                    std::env::join_paths([&local_read, &external]).unwrap(),
-                )
-                .env(
-                    "CATDESK_WRITE_ROOTS",
-                    std::env::join_paths([&external]).unwrap(),
-                )
-                .output()
-                .expect("run boundary tests with isolated environment");
-            fs::remove_dir_all(&base).expect("remove local fixtures");
-            if !external.starts_with(&base) {
-                fs::remove_dir_all(&external).expect("remove external-drive fixture");
-            }
-            assert!(
-                output.status.success()
-                    && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
-                "{}\n{}",
-                String::from_utf8_lossy(&output.stdout),
-                String::from_utf8_lossy(&output.stderr)
-            );
-            return;
-        }
-
-        let root = workspace.to_str().unwrap();
-        fs::write(local_read.join("local.txt"), "local source").unwrap();
-        fs::write(blocked.join("secret.txt"), "secret").unwrap();
-        symlink(&blocked, workspace.join("escape")).unwrap();
-        symlink(blocked.join("missing.txt"), workspace.join("dangling")).unwrap();
-        write_file(root, "workspace.txt", "workspace", false).unwrap();
-        assert_eq!(
-            read_files(root, &["workspace.txt".into()]).unwrap().files[0].text,
-            "workspace"
-        );
-        let local_path = local_read.join("local.txt").to_string_lossy().into_owned();
-        assert_eq!(
-            read_files(root, &[local_path.clone()]).unwrap().files[0].text,
-            "local source"
-        );
-        assert!(write_file(root, &local_path, "denied", false).is_err());
-        assert!(
-            edit_file(
-                root,
-                &local_path,
-                &[EditOperation::Replace {
-                    old_string: "local".into(),
-                    new_string: "mutated".into(),
-                    replace_all: false,
-                }]
-            )
-            .is_err()
-        );
-        assert!(delete_path(root, &local_path, false).is_err());
-        assert_eq!(fs::read_to_string(&local_path).unwrap(), "local source");
-
-        let drive_file = external.join("new/deep/drive.txt");
-        let drive_path = drive_file.to_string_lossy().into_owned();
-        write_file(root, &drive_path, "drive before", true).unwrap();
-        assert_eq!(
-            read_files(root, &[drive_path.clone()]).unwrap().files[0].text,
-            "drive before"
-        );
-        let listing = list_files_filtered(
-            root,
-            external.to_str(),
-            false,
-            None,
-            command::FileListingFilter::All,
-        )
-        .unwrap();
-        assert!(
-            listing
-                .entries
-                .iter()
-                .any(|entry| entry.name == "drive.txt")
-        );
-        let result = search_text(
-            root,
-            SearchTextOptions {
-                pattern: "drive before",
-                path: Some(external.to_str().unwrap()),
+    fn search_request(root: &Path, pattern: &str) -> SearchWorkerRequest {
+        SearchWorkerRequest {
+            workspace_root: root.to_string_lossy().into_owned(),
+            options: SearchTextOptions {
+                pattern: pattern.into(),
+                path: None,
                 glob: None,
                 fixed_strings: true,
                 case_insensitive: false,
@@ -1752,147 +1705,105 @@ mod tests {
                 max_matches: None,
                 max_matches_per_file: None,
                 include_hidden: false,
-                no_ignore: true,
+                no_ignore: false,
             },
+        }
+    }
+
+    #[test]
+    #[ignore = "invoked only as the search worker subprocess by other tests"]
+    fn search_worker_subprocess_entry() {
+        if std::env::var_os("CATDESK_TEST_SEARCH_WORKER").as_deref() == Some("1".as_ref()) {
+            run_search_worker().expect("execute search worker");
+        }
+    }
+
+    #[tokio::test]
+    async fn search_worker_preserves_escaped_patterns_and_completed_zero_matches() {
+        let root = test_workspace("search-worker");
+        fs::create_dir_all(&root).expect("create workspace");
+        let pattern = r#"quote="back\slash""#;
+        fs::write(
+            root.join("input.txt"),
+            format!("before\n{pattern}\nafter\n"),
         )
-        .unwrap();
-        assert_eq!(result.match_count, 1);
-        edit_file(
-            root,
-            &drive_path,
-            &[EditOperation::Replace {
-                old_string: "before".into(),
-                new_string: "after".into(),
-                replace_all: false,
-            }],
+        .expect("write input");
+
+        let request = search_request(&root, pattern);
+        let output = search_text(&request.workspace_root, request.options)
+            .await
+            .expect("search escaped text");
+        assert_eq!(output.pattern, pattern);
+        assert_eq!(output.match_count, 1);
+        assert_eq!(output.results[0].text, pattern);
+
+        let request = search_request(&root, "no-hit");
+        let output = search_text(&request.workspace_root, request.options)
+            .await
+            .expect("complete a no-match search");
+        assert_eq!(output.match_count, 0);
+        assert!(!output.truncated);
+        fs::remove_dir_all(root).expect("clean up workspace");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn search_timeout_stops_backend_descendants_without_falling_back() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = test_workspace("search-deadline");
+        let bin = root.join("bin");
+        fs::create_dir_all(&bin).expect("create fake search binaries");
+        let started = root.join("rg-started");
+        let late = root.join("rg-finished-late");
+        let fallback = root.join("grep-called");
+        let rg = bin.join("rg");
+        let grep = bin.join("grep");
+        fs::write(
+            &rg,
+            r#"#!/bin/sh
+if [ "$1" = "--version" ]; then exit 0; fi
+printf started >"$CATDESK_TEST_RG_STARTED"
+(/bin/sleep 2; printf late >"$CATDESK_TEST_RG_LATE") &
+wait
+"#,
         )
-        .unwrap();
-        assert_eq!(fs::read_to_string(&drive_file).unwrap(), "drive after");
+        .expect("write fake ripgrep");
+        fs::write(
+            &grep,
+            "#!/bin/sh\nprintf fallback >\"$CATDESK_TEST_GREP_CALLED\"\n",
+        )
+        .expect("write fake grep");
+        for file in [&rg, &grep] {
+            fs::set_permissions(file, fs::Permissions::from_mode(0o700))
+                .expect("make fake program executable");
+        }
 
-        let secret = blocked.join("secret.txt").to_string_lossy().into_owned();
-        assert!(
-            read_files(root, &[secret.clone()]).unwrap().files[0]
-                .error
-                .is_some()
-        );
-        assert!(write_file(root, &secret, "denied", false).is_err());
-        assert!(write_file(root, "escape/new.txt", "denied", true).is_err());
-        assert!(write_file(root, "dangling", "denied", true).is_err());
-        assert!(
-            read_files(root, &["escape/secret.txt".into()])
-                .unwrap()
-                .files[0]
-                .error
-                .is_some()
-        );
-        assert!(write_file(root, "new/../../blocked/missing.txt", "denied", true).is_err());
-        assert!(!blocked.join("missing.txt").exists());
-        assert!(move_path(root, &local_path, &drive_path, false, false).is_err());
+        let mut command = search_worker_command().expect("create worker command");
+        command
+            .env("PATH", &bin)
+            .env("CATDESK_TEST_RG_STARTED", &started)
+            .env("CATDESK_TEST_RG_LATE", &late)
+            .env("CATDESK_TEST_GREP_CALLED", &fallback);
+        let output = run_search_with_deadline(
+            command,
+            search_request(&root, "no-hit"),
+            Instant::now() + Duration::from_secs(1),
+        )
+        .await;
+        let started = started.is_file();
+        tokio::time::sleep(Duration::from_millis(1250)).await;
+        let left_background_work = late.exists();
+        let fell_back = fallback.exists();
+        fs::remove_dir_all(root).expect("clean up workspace");
 
-        let request = |method: &str, name: &str, arguments: serde_json::Value| JsonRpcRequest {
-            jsonrpc: "2.0".into(),
-            id: Some(json!(1)),
-            method: method.into(),
-            params: if name.is_empty() {
-                json!({})
-            } else {
-                json!({"name": name, "arguments": arguments})
-            },
-        };
-        let jobs = CommandJobManager::new();
-        let call = |req: JsonRpcRequest| {
-            let jobs = &jobs;
-            async move {
-                handle_request_with_show_detail_mode(
-                    &req,
-                    root,
-                    1,
-                    None,
-                    Mode::Both,
-                    ToolMode::MultiTools,
-                    false,
-                    false,
-                    false,
-                    true,
-                    jobs,
-                    &None,
-                    ShowDetailMode::Collapsed,
-                )
-                .await
-                .unwrap()
-            }
-        };
+        assert!(started, "the timeout must cover a running backend");
+        assert!(matches!(output, Err(SearchTextError::TimedOut)));
         assert!(
-            call(request("server/discover", "", json!({})))
-                .await
-                .result
-                .is_some()
+            !left_background_work,
+            "ripgrep descendant survived the timeout"
         );
-        let tools = call(request("tools/list", "", json!({}))).await;
-        assert!(
-            tools.result.unwrap()["tools"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|tool| tool["name"] == "read")
-        );
-        let read = call(request(
-            "tools/call",
-            "read",
-            json!({"paths": [local_path]}),
-        ))
-        .await;
-        assert_eq!(
-            read.result.unwrap()["structuredContent"]["files"][0]["text"],
-            "local source"
-        );
-        let list = call(request(
-            "tools/call",
-            "run_command",
-            json!({"command": "ls -Ra .", "cwd": external}),
-        ))
-        .await;
-        assert!(
-            list.result.unwrap()["structuredContent"]["stdout"]
-                .as_str()
-                .unwrap()
-                .contains("drive.txt")
-        );
-        let mcp_file = external.join("mcp.txt");
-        let write = call(request(
-            "tools/call",
-            "write",
-            json!({"path": mcp_file, "content": "mcp file"}),
-        ))
-        .await;
-        let result = write.result.unwrap();
-        assert_ne!(result["isError"], true);
-        assert_eq!(
-            result["_meta"]["catdesk/widgetPayload"]["changedFiles"][0]["path"],
-            mcp_file.canonicalize().unwrap().to_str().unwrap()
-        );
-        let denied_write = call(request(
-            "tools/call",
-            "write",
-            json!({"path": local_read.join("blocked.txt"), "content": "denied"}),
-        ))
-        .await;
-        assert_eq!(denied_write.result.unwrap()["isError"], true);
-        assert!(!local_read.join("blocked.txt").exists());
-        let denied_read = call(request(
-            "tools/call",
-            "read",
-            json!({"paths": [blocked.join("secret.txt")]}),
-        ))
-        .await;
-        assert_eq!(denied_read.result.unwrap()["isError"], true);
-        let denied = call(request("tools/call", "run_command", json!({"command": format!("mv {} {}", local_read.join("local.txt").display(), drive_file.display())}))).await;
-        assert_eq!(denied.result.unwrap()["isError"], true);
-
-        let moved = external.join("new/deep/moved.txt");
-        move_path(root, &drive_path, moved.to_str().unwrap(), false, false).unwrap();
-        delete_path(root, moved.to_str().unwrap(), false).unwrap();
-        assert!(!moved.exists());
+        assert!(!fell_back, "a timeout must not start another backend");
     }
 
     #[test]
