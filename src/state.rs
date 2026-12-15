@@ -11,8 +11,12 @@ use uuid::Uuid;
 
 use crate::browser::DetectedBrowser;
 use crate::command_jobs::CommandJobManager;
+use crate::dashboard_layout::DashboardPreference;
 use crate::mascot::{self, MascotPack};
-use crate::theme;
+use crate::tunnel::{TunnelProvider, TunnelStatus, TunnelTask};
+use crate::token_pricing::{
+    self, LEGACY_USAGE_BUCKET, ModelRate, UNPRICED_USAGE_BUCKET, UsageEstimate,
+};
 
 /// Log entry displayed in the TUI.
 #[derive(Clone)]
@@ -27,9 +31,10 @@ pub struct LogEntry {
 #[derive(Clone)]
 pub struct FlowLane {
     pub flow_id: String,
+    pub(crate) dashboard_session: Option<crate::workspace_router::DashboardSessionKey>,
     pub short_id: String,
     pub events: Vec<String>,
-    pub turn_usage: Option<UsageTotals>,
+    pub turn_usage: Option<UsageSummary>,
     pub bootstrap_status_active: bool,
     pub bootstrap_progress: FlowBootstrapProgress,
     pub bootstrap_status_close_deadline_ms: Option<u128>,
@@ -68,10 +73,8 @@ impl FlowBootstrapProgress {
 
 const APP_CONFIG_DIR_NAME: &str = ".catdesk";
 const APP_CONFIG_FILE_NAME: &str = "config.toml";
-pub const GPT_5_6_AND_EARLIER_USAGE_BUCKET: &str = "through-gpt-5.6";
-pub const CURRENT_USAGE_BUCKET: &str = GPT_5_6_AND_EARLIER_USAGE_BUCKET;
 /// Bump only when an existing ChatGPT connector must be removed and added again.
-pub const CURRENT_CHATGPT_CONNECTOR_REVISION: u32 = 3;
+pub const CURRENT_CHATGPT_CONNECTOR_REVISION: u32 = 6;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -105,12 +108,97 @@ impl UsageTotals {
         );
     }
 
+    fn delta_since(&self, previous: &Self) -> Self {
+        Self {
+            tool_input_tokens: self
+                .tool_input_tokens
+                .saturating_sub(previous.tool_input_tokens),
+            tool_output_tokens: self
+                .tool_output_tokens
+                .saturating_sub(previous.tool_output_tokens),
+            total_tokens: 0,
+            tool_call_count: self
+                .tool_call_count
+                .saturating_sub(previous.tool_call_count),
+        }
+        .normalized()
+    }
+
     fn normalized(mut self) -> Self {
         self.total_tokens = self
             .tool_input_tokens
             .saturating_add(self.tool_output_tokens);
         self
     }
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct UsageSummary {
+    pub(crate) totals: UsageTotals,
+    pub(crate) estimate: UsageEstimate,
+}
+
+impl UsageSummary {
+    pub(crate) fn for_call(
+        rate: Option<ModelRate>,
+        tool_input_tokens: u64,
+        tool_output_tokens: u64,
+    ) -> Self {
+        let mut totals = UsageTotals::default();
+        totals.accumulate(tool_input_tokens, tool_output_tokens, 1);
+        Self {
+            totals,
+            estimate: UsageEstimate::from_tool_tokens(rate, tool_input_tokens, tool_output_tokens),
+        }
+    }
+}
+
+fn acquire_config_lock(path: &Path) -> std::io::Result<crate::file_lock::OwnedFileLock> {
+    crate::file_lock::acquire(&path.with_extension("lock"), 3_000)
+}
+
+fn update_app_config(update: impl FnOnce(&mut AppConfig)) -> std::io::Result<PathBuf> {
+    let path = app_config_path()?;
+    let _lock = acquire_config_lock(&path)?;
+    let mut config = AppConfig::load_from_path(&path)?;
+    update(&mut config);
+    config.save_to_path(&path)?;
+    Ok(path)
+}
+
+#[cfg(not(windows))]
+fn replace_config_file(temporary_path: &Path, path: &Path) -> std::io::Result<()> {
+    fs::rename(temporary_path, path)
+}
+
+#[cfg(windows)]
+fn replace_config_file(temporary_path: &Path, path: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
+    };
+
+    let temporary_path = temporary_path
+        .as_os_str()
+        .encode_wide()
+        .chain(Some(0))
+        .collect::<Vec<_>>();
+    let path = path
+        .as_os_str()
+        .encode_wide()
+        .chain(Some(0))
+        .collect::<Vec<_>>();
+    if unsafe {
+        MoveFileExW(
+            temporary_path.as_ptr(),
+            path.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    } == 0
+    {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 #[derive(Deserialize)]
@@ -316,11 +404,14 @@ pub fn app_config_path() -> std::io::Result<PathBuf> {
 }
 
 pub fn save_widget_corner_style(style: WidgetCornerStyle) -> std::io::Result<PathBuf> {
-    let path = app_config_path()?;
-    let mut config = AppConfig::load_from_path(&path)?;
-    config.widget_corner_style = style;
-    config.save_to_path(&path)?;
-    Ok(path)
+    update_app_config(|config| config.widget_corner_style = style)
+}
+
+pub(crate) fn save_dashboard_layout(layout: Option<DashboardPreference>) -> std::io::Result<PathBuf> {
+    if layout.as_ref().is_some_and(|layout| !layout.is_valid()) {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "Invalid dashboard layout"));
+    }
+    update_app_config(|config| config.dashboard_layout = layout)
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -329,6 +420,10 @@ pub struct AppConfig {
     pub ngrok_authtoken: Option<String>,
     pub mcp_slug: Option<String>,
     pub ngrok_domain: Option<String>,
+    #[serde(default)]
+    pub(crate) tunnel_provider: TunnelProvider,
+    pub(crate) cloudflare_hostname: Option<String>,
+    pub(crate) cloudflare_tunnel_token: Option<String>,
     #[serde(default)]
     pub last_started_version: Option<String>,
     #[serde(default)]
@@ -341,6 +436,8 @@ pub struct AppConfig {
     pub show_detail_mode: ShowDetailMode,
     #[serde(default)]
     pub widget_corner_style: WidgetCornerStyle,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) dashboard_layout: Option<DashboardPreference>,
     #[serde(default)]
     pub macos_terminal_profile: Option<bool>,
     #[serde(default)]
@@ -353,11 +450,10 @@ pub struct AppConfig {
     pub handoff_enabled: bool,
     #[serde(default = "default_sandbox_enabled")]
     pub sandbox_enabled: bool,
-    pub theme: String,
-    pub mode: Mode,
-    pub tool_mode: ToolMode,
     #[serde(default)]
     pub usage_by_model: BTreeMap<String, UsageTotals>,
+    #[serde(default)]
+    pub usage_epoch: Option<String>,
     pub selected_browser: Option<DetectedBrowser>,
 }
 
@@ -371,22 +467,24 @@ impl Default for AppConfig {
             ngrok_authtoken: None,
             mcp_slug: None,
             ngrok_domain: None,
+            tunnel_provider: TunnelProvider::Ngrok,
+            cloudflare_hostname: None,
+            cloudflare_tunnel_token: None,
             last_started_version: None,
             chatgpt_connector_revision: None,
             agents_path_mode: AgentsPathMode::Default,
             token_stats_layout: TokenStatsLayout::Right,
             show_detail_mode: ShowDetailMode::Expanded,
             widget_corner_style: WidgetCornerStyle::Rounded,
+            dashboard_layout: None,
             macos_terminal_profile: None,
             ui_language: UiLanguage::English,
             partner_binagotchy_seed: None,
             set_catdesk_as_co_author: false,
             handoff_enabled: false,
             sandbox_enabled: true,
-            theme: theme::DEFAULT_THEME_ID.to_string(),
-            mode: Mode::Both,
-            tool_mode: ToolMode::MultiTools,
             usage_by_model: BTreeMap::new(),
+            usage_epoch: None,
             selected_browser: None,
         }
     }
@@ -394,6 +492,7 @@ impl Default for AppConfig {
 
 impl AppConfig {
     fn normalized(mut self) -> Self {
+        self.dashboard_layout = self.dashboard_layout.filter(DashboardPreference::is_valid);
         self.ngrok_authtoken = self
             .ngrok_authtoken
             .take()
@@ -423,9 +522,20 @@ impl AppConfig {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
             Err(e) => return Err(e),
         };
-        let mut config = toml::from_str::<Self>(&text).map_err(std::io::Error::other)?;
-        let migration =
-            toml::from_str::<UsageConfigMigration>(&text).map_err(std::io::Error::other)?;
+        // TOML's full error includes source text, which can include tunnel credentials.
+        let invalid_toml = |error: toml::de::Error| {
+            let location = error.span().map_or_else(String::new, |span| {
+                let line = text.as_bytes()[..span.start]
+                    .iter()
+                    .filter(|&&byte| byte == b'\n')
+                    .count()
+                    + 1;
+                format!(" (line {line})")
+            });
+            std::io::Error::other(format!("Invalid CatDesk config.toml{location}"))
+        };
+        let mut config = toml::from_str::<Self>(&text).map_err(&invalid_toml)?;
+        let migration = toml::from_str::<UsageConfigMigration>(&text).map_err(invalid_toml)?;
 
         match (migration.usage_totals, migration.usage_by_model) {
             (Some(_), Some(_)) => Err(std::io::Error::other(
@@ -434,7 +544,7 @@ impl AppConfig {
             (Some(legacy), None) => {
                 let _legacy_total_tokens = legacy.total_tokens;
                 config.usage_by_model.insert(
-                    GPT_5_6_AND_EARLIER_USAGE_BUCKET.to_string(),
+                    LEGACY_USAGE_BUCKET.to_string(),
                     UsageTotals {
                         tool_input_tokens: legacy.input_tokens,
                         tool_output_tokens: legacy.output_tokens,
@@ -463,6 +573,7 @@ impl AppConfig {
         }
 
         let text = toml::to_string_pretty(&config).map_err(std::io::Error::other)?;
+        let temporary_path = path.with_extension(format!("{}.tmp", Uuid::new_v4()));
         let mut options = OpenOptions::new();
         options.create(true).write(true).truncate(true);
         #[cfg(unix)]
@@ -470,15 +581,16 @@ impl AppConfig {
             use std::os::unix::fs::OpenOptionsExt;
             options.mode(0o600);
         }
-        let mut file = options.open(path)?;
+        let mut file = options.open(&temporary_path)?;
         use std::io::Write as _;
         file.write_all(text.as_bytes())?;
         file.flush()?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+            fs::set_permissions(&temporary_path, fs::Permissions::from_mode(0o600))?;
         }
+        replace_config_file(&temporary_path, path)?;
         Ok(())
     }
 }
@@ -495,8 +607,10 @@ pub enum ServerUiEvent {
     SetRemoteConnected(bool),
     RecordFlow {
         flow_id: String,
+        dashboard_session: Option<crate::workspace_router::DashboardSessionKey>,
         events: Vec<String>,
         direction: FlowDirection,
+        turn_usage: Option<UsageSummary>,
     },
     RecordBootstrapDiscoverResponse {
         flow_id: String,
@@ -511,11 +625,6 @@ pub enum ServerUiEvent {
         flow_id: String,
         tool_name: String,
         success: bool,
-    },
-    RecordTurnUsage {
-        flow_id: String,
-        tool_input_tokens: u64,
-        tool_output_tokens: u64,
     },
     BeginFlowClose {
         flow_id: String,
@@ -545,7 +654,7 @@ pub struct FlowAnimSegment {
 }
 
 /// Which MCP backends to enable.
-#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Mode {
     Computer, // run_command only
@@ -582,7 +691,7 @@ impl Mode {
 }
 
 /// Which local toolset to expose in MCP.
-#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum ToolMode {
     MultiTools, // codex/claude-style workspace tools
@@ -590,41 +699,14 @@ pub enum ToolMode {
 }
 
 impl ToolMode {
-    pub fn all() -> &'static [Self] {
-        const TOOL_MODES: [ToolMode; 2] = [ToolMode::MultiTools, ToolMode::ReadOnly];
-        &TOOL_MODES
-    }
-
     pub fn label(self) -> &'static str {
-        match self {
-            ToolMode::MultiTools => "multi-tools",
-            ToolMode::ReadOnly => "read-only",
-        }
+        self.label_for(UiLanguage::English)
     }
 
     pub fn label_for(self, language: UiLanguage) -> &'static str {
-        match (self, language) {
-            (ToolMode::MultiTools, UiLanguage::English) => "multi-tools",
-            (ToolMode::ReadOnly, UiLanguage::English) => "read-only",
-            (ToolMode::MultiTools, UiLanguage::TraditionalChinese) => "多工具",
-            (ToolMode::ReadOnly, UiLanguage::TraditionalChinese) => "唯讀",
-        }
-    }
-
-    pub fn description(self) -> &'static str {
         match self {
-            ToolMode::MultiTools => "Expose workspace read/write tools plus run_command.",
-            ToolMode::ReadOnly => "Expose safe read-only workspace tools only.",
-        }
-    }
-
-    pub fn description_for(self, language: UiLanguage) -> &'static str {
-        if language == UiLanguage::English {
-            return self.description();
-        }
-        match self {
-            ToolMode::MultiTools => "提供工作區讀寫工具與 run_command。",
-            ToolMode::ReadOnly => "只提供安全的唯讀工作區工具。",
+            Self::MultiTools => language.text("Read & write", "讀寫"),
+            Self::ReadOnly => language.text("Read-only", "唯讀"),
         }
     }
 
@@ -641,9 +723,8 @@ impl ToolMode {
     }
 }
 
-/// Shared application state across server, ngrok, and TUI.
+/// Shared application state across the server, public tunnel, and TUI.
 pub struct AppState {
-    pub theme: String,
     pub mode: Mode,
     pub tool_mode: ToolMode,
     pub show_detail_mode: ShowDetailMode,
@@ -654,13 +735,18 @@ pub struct AppState {
     pub chatgpt_connector_refresh_required: bool,
     pub chatgpt_connector_revision: Option<u32>,
     pub server_running: bool,
-    pub ngrok_running: bool,
-    pub ngrok_url: Option<String>,
+    pub(crate) tunnel_provider: TunnelProvider,
+    pub(crate) tunnel_status: Option<TunnelStatus>,
+    pub(crate) public_url: Option<String>,
+    pub(crate) tunnel_error: Option<String>,
     pub remote_connected: bool,
     pub last_remote_activity_ms: Option<u128>,
     pub devtools_running: bool,
     pub port: u16,
     pub workspace_root: String,
+    pub workspace_worker: bool,
+    pub workspace_router: bool,
+    pub(crate) dashboard_routing: Option<crate::workspace_router::DashboardRouting>,
     pub mascot_seed: u64,
     pub partner_binagotchy_seed: Option<String>,
     pub set_catdesk_as_co_author: bool,
@@ -676,13 +762,18 @@ pub struct AppState {
     pub request_count: u64,
     pub last_tool_call_ms: Option<u128>,
     pub usage_by_model: BTreeMap<String, UsageTotals>,
-    pub session_usage_totals: UsageTotals,
+    persisted_usage_by_model: BTreeMap<String, UsageTotals>,
+    usage_reset_requested: bool,
+    persisted_config: AppConfig,
+    pub(crate) session_usage: UsageSummary,
     pub command_jobs: CommandJobManager,
     config_path: PathBuf,
     pub server_handle: Option<tokio::task::JoinHandle<()>>,
-    pub ngrok_task: Option<tokio::task::JoinHandle<()>>,
+    pub(crate) tunnel_task: Option<TunnelTask>,
     pub remote_browser_child: Option<tokio::process::Child>,
     pub devtools_child: Option<tokio::process::Child>,
+    pub router_client_guard: Option<crate::workspace_router::RouterClientGuard>,
+    pub router_client_heartbeat: Option<tokio::task::JoinHandle<()>>,
 }
 
 pub type SharedState = Arc<Mutex<AppState>>;
@@ -744,11 +835,7 @@ pub fn load_ngrok_authtoken() -> std::io::Result<Option<String>> {
 }
 
 pub fn save_ngrok_authtoken(token: &str) -> std::io::Result<PathBuf> {
-    let path = app_config_path()?;
-    let mut config = AppConfig::load_from_path(&path)?;
-    config.ngrok_authtoken = Some(token.to_string());
-    config.save_to_path(&path)?;
-    Ok(path)
+    update_app_config(|config| config.ngrok_authtoken = Some(token.to_string()))
 }
 
 pub fn load_ngrok_domain() -> std::io::Result<Option<String>> {
@@ -756,35 +843,32 @@ pub fn load_ngrok_domain() -> std::io::Result<Option<String>> {
 }
 
 pub fn save_ngrok_domain(domain: &str) -> std::io::Result<PathBuf> {
-    let path = app_config_path()?;
-    let mut config = AppConfig::load_from_path(&path)?;
-    config.ngrok_domain = Some(domain.to_string());
-    config.save_to_path(&path)?;
-    Ok(path)
+    update_app_config(|config| config.ngrok_domain = Some(domain.to_string()))
+}
+
+pub(crate) fn save_tunnel_settings(
+    provider: TunnelProvider,
+    cloudflare: Option<(String, String)>,
+) -> std::io::Result<PathBuf> {
+    update_app_config(|config| {
+        config.tunnel_provider = provider;
+        if let Some((hostname, token)) = cloudflare {
+            config.cloudflare_hostname = Some(hostname);
+            config.cloudflare_tunnel_token = Some(token);
+        }
+    })
 }
 
 pub fn save_agents_path_mode(mode: AgentsPathMode) -> std::io::Result<PathBuf> {
-    let path = app_config_path()?;
-    let mut config = AppConfig::load_from_path(&path)?;
-    config.agents_path_mode = mode;
-    config.save_to_path(&path)?;
-    Ok(path)
+    update_app_config(|config| config.agents_path_mode = mode)
 }
 
 pub fn save_token_stats_layout(layout: TokenStatsLayout) -> std::io::Result<PathBuf> {
-    let path = app_config_path()?;
-    let mut config = AppConfig::load_from_path(&path)?;
-    config.token_stats_layout = layout;
-    config.save_to_path(&path)?;
-    Ok(path)
+    update_app_config(|config| config.token_stats_layout = layout)
 }
 
 pub fn save_show_detail_mode(mode: ShowDetailMode) -> std::io::Result<PathBuf> {
-    let path = app_config_path()?;
-    let mut config = AppConfig::load_from_path(&path)?;
-    config.show_detail_mode = mode;
-    config.save_to_path(&path)?;
-    Ok(path)
+    update_app_config(|config| config.show_detail_mode = mode)
 }
 
 pub fn load_macos_terminal_profile() -> std::io::Result<Option<bool>> {
@@ -792,11 +876,7 @@ pub fn load_macos_terminal_profile() -> std::io::Result<Option<bool>> {
 }
 
 pub fn save_macos_terminal_profile(enabled: bool) -> std::io::Result<PathBuf> {
-    let path = app_config_path()?;
-    let mut config = AppConfig::load_from_path(&path)?;
-    config.macos_terminal_profile = Some(enabled);
-    config.save_to_path(&path)?;
-    Ok(path)
+    update_app_config(|config| config.macos_terminal_profile = Some(enabled))
 }
 
 pub(crate) fn parse_seed_hex(seed: &str) -> std::io::Result<u64> {
@@ -988,7 +1068,9 @@ impl AppState {
         config_path: PathBuf,
     ) -> std::io::Result<Self> {
         let config = AppConfig::load_from_path(&config_path)?;
+        let persisted_config = config.clone();
         let partner_binagotchy_seed = config.partner_binagotchy_seed.clone();
+        let persisted_usage_by_model = config.usage_by_model.clone();
         let mascot_seed = if let Some(seed) = partner_binagotchy_seed.as_deref() {
             parse_seed_hex(seed)?
         } else {
@@ -999,7 +1081,13 @@ impl AppState {
         if partner_binagotchy_seed.is_none() {
             mascot::archive_startup_mascot(mascot_seed)?;
         }
-        let is_returning_user = config.mcp_slug.is_some() && config.ngrok_domain.is_some();
+        let tunnel_configured = match config.tunnel_provider {
+            TunnelProvider::Ngrok => config.ngrok_domain.is_some(),
+            TunnelProvider::Cloudflare => {
+                config.cloudflare_hostname.is_some() && config.cloudflare_tunnel_token.is_some()
+            }
+        };
+        let is_returning_user = config.mcp_slug.is_some() && tunnel_configured;
         let stored_connector_revision = config.chatgpt_connector_revision;
         let chatgpt_connector_refresh_required = is_returning_user
             && stored_connector_revision.unwrap_or(0) < CURRENT_CHATGPT_CONNECTOR_REVISION;
@@ -1014,9 +1102,9 @@ impl AppState {
         };
 
         Ok(Self {
-            theme: config.theme,
-            mode: config.mode,
-            tool_mode: config.tool_mode,
+            // The interactive launcher sets both choices before serving tools.
+            mode: Mode::Computer,
+            tool_mode: ToolMode::ReadOnly,
             show_detail_mode: config.show_detail_mode,
             ui_language: config.ui_language,
             mcp_slug,
@@ -1025,8 +1113,10 @@ impl AppState {
             chatgpt_connector_refresh_required,
             chatgpt_connector_revision,
             server_running: false,
-            ngrok_running: false,
-            ngrok_url: None,
+            tunnel_provider: config.tunnel_provider,
+            tunnel_status: None,
+            public_url: None,
+            tunnel_error: None,
             remote_connected: false,
             last_remote_activity_ms: None,
             devtools_running: false,
@@ -1038,6 +1128,9 @@ impl AppState {
             sandbox_enabled: config.sandbox_enabled,
             mascot,
             workspace_root,
+            workspace_worker: false,
+            workspace_router: false,
+            dashboard_routing: None,
             detected_browsers: Vec::new(),
             selected_browser: config.selected_browser,
             logs: Vec::new(),
@@ -1047,26 +1140,31 @@ impl AppState {
             request_count: 0,
             last_tool_call_ms: None,
             usage_by_model: config.usage_by_model,
-            session_usage_totals: UsageTotals::default(),
+            persisted_usage_by_model,
+            usage_reset_requested: false,
+            persisted_config,
+            session_usage: UsageSummary::default(),
             command_jobs: CommandJobManager::new(),
             config_path,
             server_handle: None,
-            ngrok_task: None,
+            tunnel_task: None,
             remote_browser_child: None,
             devtools_child: None,
+            router_client_guard: None,
+            router_client_heartbeat: None,
         })
-    }
-
-    pub fn current_theme(&self) -> &'static theme::ThemeDef {
-        theme::resolve(&self.theme)
     }
 
     pub fn mcp_path(&self) -> String {
         format!("/{}/mcp", self.mcp_slug)
     }
 
+    pub(crate) fn tunnel_is_running(&self) -> bool {
+        self.tunnel_status == Some(TunnelStatus::Running)
+    }
+
     pub fn public_mcp_url(&self) -> Option<String> {
-        self.ngrok_url
+        self.public_url
             .as_ref()
             .map(|url| format!("{url}{}", self.mcp_path()))
     }
@@ -1088,21 +1186,63 @@ impl AppState {
 
     fn app_config(&self) -> std::io::Result<AppConfig> {
         let mut config = AppConfig::load_from_path(&self.config_path)?;
-        config.mcp_slug = Some(self.mcp_slug.clone());
-        config.ngrok_domain = self.ngrok_domain.clone();
+        if self.persisted_config.mcp_slug.as_deref() != Some(&self.mcp_slug) {
+            config.mcp_slug = Some(self.mcp_slug.clone());
+        }
+        if self.ngrok_domain != self.persisted_config.ngrok_domain {
+            config.ngrok_domain = self.ngrok_domain.clone();
+        }
         config.last_started_version = Some(env!("CARGO_PKG_VERSION").to_string());
-        config.chatgpt_connector_revision = self.chatgpt_connector_revision;
-        config.partner_binagotchy_seed = self.partner_binagotchy_seed.clone();
-        config.set_catdesk_as_co_author = self.set_catdesk_as_co_author;
-        config.handoff_enabled = self.handoff_enabled;
-        config.sandbox_enabled = self.sandbox_enabled;
-        config.theme = self.theme.clone();
-        config.mode = self.mode;
-        config.tool_mode = self.tool_mode;
-        config.show_detail_mode = self.show_detail_mode;
-        config.ui_language = self.ui_language;
-        config.usage_by_model = self.usage_by_model.clone();
-        config.selected_browser = self.selected_browser.clone();
+        if self.chatgpt_connector_revision != self.persisted_config.chatgpt_connector_revision {
+            config.chatgpt_connector_revision = self.chatgpt_connector_revision;
+        }
+        if self.partner_binagotchy_seed != self.persisted_config.partner_binagotchy_seed {
+            config.partner_binagotchy_seed = self.partner_binagotchy_seed.clone();
+        }
+        if self.set_catdesk_as_co_author != self.persisted_config.set_catdesk_as_co_author {
+            config.set_catdesk_as_co_author = self.set_catdesk_as_co_author;
+        }
+        if self.handoff_enabled != self.persisted_config.handoff_enabled {
+            config.handoff_enabled = self.handoff_enabled;
+        }
+        if self.sandbox_enabled != self.persisted_config.sandbox_enabled {
+            config.sandbox_enabled = self.sandbox_enabled;
+        }
+        if self.show_detail_mode != self.persisted_config.show_detail_mode {
+            config.show_detail_mode = self.show_detail_mode;
+        }
+        if self.ui_language != self.persisted_config.ui_language {
+            config.ui_language = self.ui_language;
+        }
+        if self.usage_reset_requested {
+            config.usage_epoch = Some(Uuid::new_v4().to_string());
+            config.usage_by_model.clear();
+        }
+        // Do not resurrect pre-reset usage from another process's stale snapshot.
+        let stale_epoch =
+            !self.usage_reset_requested && config.usage_epoch != self.persisted_config.usage_epoch;
+        for (bucket, usage) in &self.usage_by_model {
+            if stale_epoch {
+                break;
+            }
+            let previous = self
+                .persisted_usage_by_model
+                .get(bucket)
+                .cloned()
+                .unwrap_or_default();
+            let delta = usage.delta_since(&previous);
+            config
+                .usage_by_model
+                .entry(bucket.clone())
+                .or_default()
+                .merge(&delta);
+        }
+        if !self.server_running
+            && serde_json::to_value(&self.selected_browser).ok()
+                != serde_json::to_value(&self.persisted_config.selected_browser).ok()
+        {
+            config.selected_browser = self.selected_browser.clone();
+        }
         Ok(config.normalized())
     }
 
@@ -1115,8 +1255,37 @@ impl AppState {
         self.chatgpt_connector_refresh_required = false;
     }
 
-    pub fn persist_state(&self) -> std::io::Result<()> {
-        self.app_config()?.save_to_path(&self.config_path)
+    pub fn persist_state(&mut self) -> std::io::Result<()> {
+        // Config locks can wait for another process. On a multi-thread Tokio
+        // runtime, let the executor replace this blocked worker thread.
+        if tokio::runtime::Handle::try_current().is_ok_and(|handle| {
+            handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread
+        }) {
+            return tokio::task::block_in_place(|| self.persist_state_inner());
+        }
+        self.persist_state_inner()
+    }
+
+    fn persist_state_inner(&mut self) -> std::io::Result<()> {
+        let _lock = acquire_config_lock(&self.config_path)?;
+        let config = self.app_config()?;
+        config.save_to_path(&self.config_path)?;
+        self.show_detail_mode = config.show_detail_mode;
+        self.ui_language = config.ui_language;
+        self.ngrok_domain = config.ngrok_domain.clone();
+        self.chatgpt_connector_revision = config.chatgpt_connector_revision;
+        self.partner_binagotchy_seed = config.partner_binagotchy_seed.clone();
+        self.set_catdesk_as_co_author = config.set_catdesk_as_co_author;
+        self.handoff_enabled = config.handoff_enabled;
+        self.sandbox_enabled = config.sandbox_enabled;
+        if !self.server_running {
+            self.selected_browser = config.selected_browser.clone();
+        }
+        self.usage_by_model = config.usage_by_model.clone();
+        self.persisted_usage_by_model = config.usage_by_model.clone();
+        self.persisted_config = config;
+        self.usage_reset_requested = false;
+        Ok(())
     }
 
     pub fn persist_state_with_log(&mut self) {
@@ -1126,20 +1295,52 @@ impl AppState {
     }
 
     pub fn all_time_usage_totals(&self) -> UsageTotals {
-        let mut totals = UsageTotals::default();
-        for usage in self.usage_by_model.values() {
-            totals.merge(usage);
-        }
-        totals
+        self.all_time_usage().totals
     }
 
-    pub fn record_turn_usage(&mut self, tool_input_tokens: u64, tool_output_tokens: u64) {
+    pub(crate) fn all_time_usage(&self) -> UsageSummary {
+        let mut summary = UsageSummary::default();
+        for (bucket, usage) in &self.usage_by_model {
+            summary.totals.merge(usage);
+            summary.estimate.merge(UsageEstimate::from_tool_tokens(
+                token_pricing::rate_for_bucket(bucket),
+                usage.tool_input_tokens,
+                usage.tool_output_tokens,
+            ));
+        }
+        summary
+    }
+
+    pub fn reset_token_billing(&mut self) {
+        self.usage_by_model.clear();
+        self.persisted_usage_by_model.clear();
+        self.usage_reset_requested = true;
+    }
+
+    pub(crate) fn record_turn_usage(
+        &mut self,
+        rate: Option<ModelRate>,
+        tool_input_tokens: u64,
+        tool_output_tokens: u64,
+    ) -> UsageSummary {
+        if !self.usage_reset_requested {
+            if let Ok(config) = AppConfig::load_from_path(&self.config_path) {
+                if config.usage_epoch != self.persisted_config.usage_epoch {
+                    self.usage_by_model = config.usage_by_model.clone();
+                    self.persisted_usage_by_model = config.usage_by_model;
+                    self.persisted_config.usage_epoch = config.usage_epoch;
+                }
+            }
+        }
+        let bucket = rate.map_or(UNPRICED_USAGE_BUCKET, |rate| rate.model_id);
+        let usage = UsageSummary::for_call(rate, tool_input_tokens, tool_output_tokens);
         self.usage_by_model
-            .entry(CURRENT_USAGE_BUCKET.to_string())
+            .entry(bucket.to_string())
             .or_default()
-            .accumulate(tool_input_tokens, tool_output_tokens, 1);
-        self.session_usage_totals
-            .accumulate(tool_input_tokens, tool_output_tokens, 1);
+            .merge(&usage.totals);
+        self.session_usage.totals.merge(&usage.totals);
+        self.session_usage.estimate.merge(usage.estimate);
+        usage
     }
 
     pub fn apply_server_ui_event(&mut self, event: ServerUiEvent) {
@@ -1157,10 +1358,28 @@ impl AppState {
             }
             ServerUiEvent::RecordFlow {
                 flow_id,
+                dashboard_session,
                 events,
                 direction,
+                turn_usage,
             } => {
+                if let Some(flow) = self.flows.iter_mut().find(|flow| flow.flow_id == flow_id)
+                    && flow.dashboard_session != dashboard_session
+                {
+                    flow.anim_queue.clear();
+                    flow.turn_usage = None;
+                }
                 self.record_flow(&flow_id, &events, direction);
+                if !events.is_empty()
+                    && let Some(flow) = self.flows.first_mut()
+                {
+                    flow.dashboard_session = dashboard_session;
+                    if direction == FlowDirection::Backward
+                        && events.iter().any(|event| event.starts_with("tools/call:"))
+                    {
+                        flow.turn_usage = turn_usage;
+                    }
+                }
             }
             ServerUiEvent::RecordBootstrapDiscoverResponse { flow_id, success } => {
                 self.record_bootstrap_discover_response(&flow_id, success);
@@ -1178,13 +1397,6 @@ impl AppState {
                 success,
             } => {
                 self.record_bootstrap_widget_read_response(&flow_id, &tool_name, success);
-            }
-            ServerUiEvent::RecordTurnUsage {
-                flow_id,
-                tool_input_tokens,
-                tool_output_tokens,
-            } => {
-                self.record_flow_turn_usage(&flow_id, tool_input_tokens, tool_output_tokens);
             }
             ServerUiEvent::BeginFlowClose { flow_id } => {
                 self.begin_flow_close(&flow_id);
@@ -1262,6 +1474,7 @@ impl AppState {
             0,
             FlowLane {
                 flow_id: flow_id.to_string(),
+                dashboard_session: None,
                 short_id: short_flow_id(flow_id),
                 events: trimmed,
                 turn_usage: None,
@@ -1340,22 +1553,6 @@ impl AppState {
             .loaded_widget_tool_names
             .insert(tool_name.to_string());
         self.sync_flow_bootstrap_progress(flow_id);
-    }
-
-    pub fn record_flow_turn_usage(
-        &mut self,
-        flow_id: &str,
-        tool_input_tokens: u64,
-        tool_output_tokens: u64,
-    ) {
-        let flow = self
-            .flows
-            .iter_mut()
-            .find(|flow| flow.flow_id == flow_id)
-            .expect("tool usage received for unknown flow");
-        let mut usage = UsageTotals::default();
-        usage.accumulate(tool_input_tokens, tool_output_tokens, 1);
-        flow.turn_usage = Some(usage);
     }
 
     pub fn begin_flow_close(&mut self, flow_id: &str) {
@@ -1603,9 +1800,8 @@ mod tests {
         )
         .expect("load app state");
 
-        assert_eq!(app.theme, "neon");
-        assert!(matches!(app.mode, Mode::Browser));
-        assert!(matches!(app.tool_mode, ToolMode::MultiTools));
+        assert_eq!(app.mode, Mode::Computer);
+        assert_eq!(app.tool_mode, ToolMode::ReadOnly);
         assert!(matches!(app.show_detail_mode, ShowDetailMode::Collapsed));
         assert!(app.set_catdesk_as_co_author);
         assert!(!app.handoff_enabled);
@@ -1619,10 +1815,12 @@ mod tests {
         assert_eq!(all_time_usage.tool_output_tokens, 34);
         assert_eq!(all_time_usage.total_tokens, 154);
         assert_eq!(all_time_usage.tool_call_count, 7);
-        assert_eq!(app.session_usage_totals, UsageTotals::default());
+        assert_eq!(app.session_usage.totals, UsageTotals::default());
 
         let migrated = std::fs::read_to_string(&config_path).expect("read migrated config");
         assert!(!migrated.contains("[usageTotals]"));
+        let migrated_config: toml::Value = toml::from_str(&migrated).unwrap();
+        assert!(migrated_config.get("theme").is_none());
         assert!(migrated.contains("[usageByModel.\"through-gpt-5.6\"]"));
         assert!(migrated.contains("toolInputTokens = 120"));
         assert!(migrated.contains("toolOutputTokens = 34"));
@@ -1643,8 +1841,7 @@ mod tests {
         let config_path = workspace.join(APP_CONFIG_FILE_NAME);
         std::fs::write(
             &config_path,
-            r#"theme = "neon"
-mode = "both"
+            r#"mode = "both"
 toolMode = "multiTools"
 
 [usageTotals]
@@ -1692,25 +1889,22 @@ toolCallCount = 1
             config_path.clone(),
         )
         .expect("create app state");
-        app.theme = "neon".into();
-        app.mode = Mode::Computer;
-        app.tool_mode = ToolMode::ReadOnly;
+        app.mode = Mode::Both;
+        app.tool_mode = ToolMode::MultiTools;
         app.handoff_enabled = true;
         app.usage_by_model
-            .entry(CURRENT_USAGE_BUCKET.to_string())
+            .entry(LEGACY_USAGE_BUCKET.to_string())
             .or_default()
             .accumulate(12, 8, 3);
-        app.session_usage_totals.accumulate(100, 200, 1);
+        app.session_usage =
+            UsageSummary::for_call(token_pricing::rate_for_model("gpt-6.2-astra"), 100, 200);
         app.persist_state().expect("persist state");
 
         let saved = AppConfig::load_from_path(&config_path).expect("load config file");
-        assert_eq!(saved.theme, "neon");
-        assert!(matches!(saved.mode, Mode::Computer));
-        assert!(matches!(saved.tool_mode, ToolMode::ReadOnly));
         assert!(saved.handoff_enabled);
         let saved_usage = saved
             .usage_by_model
-            .get(CURRENT_USAGE_BUCKET)
+            .get(LEGACY_USAGE_BUCKET)
             .expect("saved current usage bucket");
         assert_eq!(saved_usage.tool_input_tokens, 12);
         assert_eq!(saved_usage.tool_output_tokens, 8);
@@ -1724,11 +1918,292 @@ toolCallCount = 1
         )
         .expect("reload app state");
         assert_eq!(reloaded.all_time_usage_totals().total_tokens, 20);
+        assert_eq!(reloaded.mode, Mode::Computer);
+        assert_eq!(reloaded.tool_mode, ToolMode::ReadOnly);
         assert!(reloaded.handoff_enabled);
-        assert_eq!(reloaded.session_usage_totals, UsageTotals::default());
+        assert_eq!(reloaded.session_usage.totals, UsageTotals::default());
+        assert_eq!(reloaded.session_usage.estimate, UsageEstimate::default());
+        assert!((reloaded.all_time_usage().estimate.usd - 0.0004).abs() < 1e-12);
 
         let _ = std::fs::remove_file(config_path);
         let _ = std::fs::remove_dir(workspace);
+    }
+
+    #[test]
+    fn shared_config_merges_usage_from_multiple_workspace_processes() {
+        let unique = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let workspace = std::env::temp_dir().join(format!("catdesk-worker-config-{unique}"));
+        std::fs::create_dir_all(&workspace).expect("create temp workspace");
+        let router_config_path = workspace.join(APP_CONFIG_FILE_NAME);
+
+        let mut router_config = AppConfig::default();
+        router_config
+            .usage_by_model
+            .entry(LEGACY_USAGE_BUCKET.to_string())
+            .or_default()
+            .accumulate(10, 5, 1);
+        router_config
+            .save_to_path(&router_config_path)
+            .expect("save router config");
+
+        let mut first_worker = AppState::from_config_path(
+            8787,
+            workspace.to_string_lossy().into_owned(),
+            router_config_path.clone(),
+        )
+        .expect("create first worker state");
+        let mut second_worker = AppState::from_config_path(
+            8788,
+            workspace.to_string_lossy().into_owned(),
+            router_config_path.clone(),
+        )
+        .expect("create second worker state");
+
+        first_worker.record_turn_usage(token_pricing::rate_for_model("gpt-6.2-astra"), 100, 50);
+        second_worker.record_turn_usage(token_pricing::rate_for_model("gpt-6-luna"), 40, 10);
+        second_worker.record_turn_usage(None, 3, 4);
+        first_worker.persist_state().expect("persist first worker");
+        second_worker
+            .persist_state()
+            .expect("persist second worker");
+
+        let shared_config =
+            AppConfig::load_from_path(&router_config_path).expect("reload shared config");
+        assert_eq!(
+            shared_config.usage_by_model[LEGACY_USAGE_BUCKET].total_tokens,
+            15
+        );
+        assert_eq!(
+            shared_config.usage_by_model["gpt-6.2-astra"].total_tokens,
+            150
+        );
+        assert_eq!(shared_config.usage_by_model["gpt-6-luna"].total_tokens, 50);
+        assert_eq!(
+            shared_config.usage_by_model[UNPRICED_USAGE_BUCKET].total_tokens,
+            7
+        );
+        let summary = second_worker.all_time_usage();
+        assert_eq!(summary.totals.total_tokens, 222);
+        assert_eq!(summary.totals.tool_call_count, 4);
+        assert!((summary.estimate.usd - 0.004746).abs() < 1e-12);
+        assert_eq!(summary.estimate.unpriced_tokens, 7);
+        assert_eq!(first_worker.session_usage.totals.total_tokens, 150);
+        assert_eq!(second_worker.session_usage.totals.total_tokens, 57);
+
+        let _ = std::fs::remove_file(router_config_path);
+        let _ = std::fs::remove_dir_all(workspace);
+    }
+
+    #[test]
+    fn reset_token_billing_invalidates_other_workers_stale_usage() {
+        let unique = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("catdesk-reset-multi-{unique}"));
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join(APP_CONFIG_FILE_NAME);
+        let mut first =
+            AppState::from_config_path(8787, root.to_string_lossy().into_owned(), path.clone())
+                .unwrap();
+        let mut second =
+            AppState::from_config_path(8788, root.to_string_lossy().into_owned(), path.clone())
+                .unwrap();
+        first.record_turn_usage(token_pricing::rate_for_model("gpt-6.2-astra"), 100, 50);
+        first.persist_state().unwrap();
+        second.record_turn_usage(token_pricing::rate_for_model("gpt-6-luna"), 20, 10);
+        second.persist_state().unwrap();
+        first.reset_token_billing();
+        first.persist_state().unwrap();
+        assert!(
+            AppConfig::load_from_path(&path)
+                .unwrap()
+                .usage_by_model
+                .is_empty()
+        );
+        second.record_turn_usage(None, 1, 2);
+        second.persist_state().unwrap();
+        let config = AppConfig::load_from_path(&path).unwrap();
+        assert_eq!(
+            config
+                .usage_by_model
+                .values()
+                .map(|u| u.total_tokens)
+                .sum::<u64>(),
+            3
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn reset_token_billing_clears_persisted_usage_and_survives_reload() {
+        let unique = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("catdesk-reset-usage-{unique}"));
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join(APP_CONFIG_FILE_NAME);
+        let mut app =
+            AppState::from_config_path(8787, root.to_string_lossy().into_owned(), path.clone())
+                .unwrap();
+        app.record_turn_usage(None, 100, 70);
+        app.persist_state().unwrap();
+        assert!(app.all_time_usage_totals().total_tokens > 0);
+        app.reset_token_billing();
+        app.persist_state().unwrap();
+        assert_eq!(app.all_time_usage_totals().total_tokens, 0);
+        let mut reloaded =
+            AppState::from_config_path(8787, root.to_string_lossy().into_owned(), path.clone())
+                .unwrap();
+        assert_eq!(reloaded.all_time_usage_totals().total_tokens, 0);
+        reloaded.record_turn_usage(None, 2, 3);
+        reloaded.persist_state().unwrap();
+        assert_eq!(
+            AppConfig::load_from_path(&path)
+                .unwrap()
+                .usage_by_model
+                .values()
+                .map(|usage| usage.total_tokens)
+                .sum::<u64>(),
+            5
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn launch_choices_are_not_saved_or_reloaded() {
+        let (mut first, root, config_path) = test_app("catdesk-launch-choices");
+        first.mode = Mode::Both;
+        first.tool_mode = ToolMode::MultiTools;
+        first.persist_state().unwrap();
+
+        let open = || {
+            AppState::from_config_path(
+                8788,
+                root.to_string_lossy().into_owned(),
+                config_path.clone(),
+            )
+            .unwrap()
+        };
+        let mut second = open();
+        assert_eq!(
+            (second.mode, second.tool_mode),
+            (Mode::Computer, ToolMode::ReadOnly)
+        );
+        second.mode = Mode::Browser;
+        second.persist_state().unwrap();
+
+        first.server_running = true;
+        first.record_turn_usage(None, 3, 4);
+        first.persist_state().unwrap();
+        assert_eq!(
+            (first.mode, first.tool_mode),
+            (Mode::Both, ToolMode::MultiTools)
+        );
+        assert_eq!(
+            (second.mode, second.tool_mode),
+            (Mode::Browser, ToolMode::ReadOnly)
+        );
+        let reloaded = open();
+        assert_eq!(
+            (reloaded.mode, reloaded.tool_mode),
+            (Mode::Computer, ToolMode::ReadOnly)
+        );
+
+        let config: toml::Value =
+            toml::from_str(&fs::read_to_string(&config_path).unwrap()).unwrap();
+        for key in ["mode", "toolMode", "workspaces"] {
+            assert!(config.get(key).is_none(), "{key} must not be persisted");
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn shared_config_does_not_restore_stale_workspace_settings() {
+        let unique = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let workspace = std::env::temp_dir().join(format!("catdesk-shared-settings-{unique}"));
+        std::fs::create_dir_all(&workspace).expect("create temp workspace");
+        let config_path = workspace.join(APP_CONFIG_FILE_NAME);
+
+        AppConfig::default()
+            .save_to_path(&config_path)
+            .expect("save initial config");
+
+        let mut workspace_a = AppState::from_config_path(
+            8787,
+            workspace.to_string_lossy().into_owned(),
+            config_path.clone(),
+        )
+        .expect("create workspace A");
+        let mut workspace_b = AppState::from_config_path(
+            8788,
+            workspace.to_string_lossy().into_owned(),
+            config_path.clone(),
+        )
+        .expect("create workspace B");
+
+        workspace_b.ui_language = UiLanguage::TraditionalChinese;
+        workspace_b
+            .persist_state()
+            .expect("persist workspace B language");
+
+        workspace_a.record_turn_usage(None, 10, 5);
+        workspace_a
+            .persist_state()
+            .expect("persist workspace A usage");
+        assert_eq!(workspace_a.ui_language, UiLanguage::TraditionalChinese);
+
+        workspace_a.record_turn_usage(None, 3, 2);
+        workspace_a
+            .persist_state()
+            .expect("persist workspace A usage again");
+
+        let saved = AppConfig::load_from_path(&config_path).expect("reload shared config");
+        assert_eq!(saved.ui_language, UiLanguage::TraditionalChinese);
+
+        let _ = std::fs::remove_file(config_path);
+        let _ = std::fs::remove_dir_all(workspace);
+    }
+
+    #[test]
+    fn tunnel_provider_defaults_to_ngrok_and_cloudflare_settings_round_trip() {
+        let root = std::env::temp_dir().join(format!("catdesk-tunnel-config-{}", Uuid::new_v4()));
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join("config.toml");
+        fs::write(&path, "ngrokAuthtoken = 'test-ngrok'\nngrokDomain = 'my.ngrok.example'\n").unwrap();
+
+        let mut config = AppConfig::load_from_path(&path).unwrap();
+        assert_eq!(config.tunnel_provider, TunnelProvider::Ngrok);
+        assert!(config.cloudflare_hostname.is_none());
+        assert!(config.cloudflare_tunnel_token.is_none());
+        config.tunnel_provider = TunnelProvider::Cloudflare;
+        config.cloudflare_hostname = Some("catdesk.example.com".into());
+        config.cloudflare_tunnel_token = Some("test-cloudflare-token".into());
+        config.save_to_path(&path).unwrap();
+
+        let config = AppConfig::load_from_path(&path).unwrap();
+        assert_eq!(config.tunnel_provider, TunnelProvider::Cloudflare);
+        assert_eq!(config.cloudflare_hostname.as_deref(), Some("catdesk.example.com"));
+        assert_eq!(config.cloudflare_tunnel_token.as_deref(), Some("test-cloudflare-token"));
+        assert_eq!(config.ngrok_authtoken.as_deref(), Some("test-ngrok"));
+        assert_eq!(config.ngrok_domain.as_deref(), Some("my.ngrok.example"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+
+        fs::write(&path, "cloudflareTunnelToken = ['test-cloudflare-token']\n").unwrap();
+        let error = AppConfig::load_from_path(&path).err().unwrap().to_string();
+        assert_eq!(error, "Invalid CatDesk config.toml (line 1)");
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -1824,6 +2299,30 @@ toolCallCount = 1
     }
 
     #[test]
+    fn app_config_round_trips_dashboard_layout_without_default_entries() {
+        let dir = std::env::temp_dir().join(format!("catdesk-dashboard-config-{}", Uuid::new_v4()));
+        let path = dir.join("config.toml");
+        let mut config = AppConfig {
+            ngrok_domain: Some("fixture.example.com".to_string()),
+            ..AppConfig::default()
+        };
+        config.save_to_path(&path).unwrap();
+        assert!(!std::fs::read_to_string(&path).unwrap().contains("dashboardLayout"));
+
+        let layout = DashboardPreference::Tiled(crate::dashboard_layout::DashboardLayout::stacked());
+        config.dashboard_layout = Some(layout.clone());
+        config.save_to_path(&path).unwrap();
+        let reloaded = AppConfig::load_from_path(&path).unwrap();
+        assert_eq!(reloaded.dashboard_layout, Some(layout));
+        assert_eq!(reloaded.ngrok_domain, config.ngrok_domain);
+
+        config.dashboard_layout = None;
+        config.save_to_path(&path).unwrap();
+        assert!(AppConfig::load_from_path(&path).unwrap().dashboard_layout.is_none());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn app_config_round_trips_show_detail_mode() {
         let unique = SystemTime::now()
             .duration_since(SystemTime::UNIX_EPOCH)
@@ -1906,7 +2405,6 @@ toolCallCount = 1
         std::fs::write(
             &config_path,
             r#"
-theme = "concise"
 mode = "both"
 toolMode = "multiTools"
 partnerBinagotchySeed = "00000000000000ff"
@@ -2028,17 +2526,24 @@ toolCallCount = 0
             &["tools/call:read".to_string()],
             FlowDirection::Forward,
         );
-        app.record_flow_turn_usage("stateless", 123, 45);
+        app.apply_server_ui_event(ServerUiEvent::RecordFlow {
+            flow_id: "stateless".into(),
+            dashboard_session: None,
+            events: vec!["tools/call:read".into()],
+            direction: FlowDirection::Backward,
+            turn_usage: Some(UsageSummary::for_call(None, 123, 45)),
+        });
 
         let usage = app
             .flows
             .first()
             .and_then(|flow| flow.turn_usage.as_ref())
             .expect("missing turn usage");
-        assert_eq!(usage.tool_input_tokens, 123);
-        assert_eq!(usage.tool_output_tokens, 45);
-        assert_eq!(usage.total_tokens, 168);
-        assert_eq!(usage.tool_call_count, 1);
+        assert_eq!(usage.totals.tool_input_tokens, 123);
+        assert_eq!(usage.totals.tool_output_tokens, 45);
+        assert_eq!(usage.totals.total_tokens, 168);
+        assert_eq!(usage.totals.tool_call_count, 1);
+        assert_eq!(usage.estimate.unpriced_tokens, 168);
 
         app.record_flow(
             "stateless",
