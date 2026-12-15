@@ -287,22 +287,30 @@ pub(crate) fn with_cloudflare_probe(router: Router, probe: &PublicProbe) -> Rout
     let proof = axum::http::HeaderValue::from_str(&probe.proof).expect("UUID is a header value");
     router.route(
         &probe.path,
-        post(move |headers: HeaderMap, Json(body): Json<Value>| async move {
-            if body["method"] != "server/discover" {
-                return StatusCode::NOT_FOUND.into_response();
-            }
-            if let Err(response) = validate_modern_request(&body, &headers) {
-                return response;
-            }
-            let Ok(request) = serde_json::from_value::<JsonRpcRequest>(body) else {
-                return StatusCode::BAD_REQUEST.into_response();
-            };
-            (
-                [("cache-control", "no-store"), (PROBE_HEADER, proof.to_str().unwrap())],
-                Json(mcp::handle_server_discover(&request, ShowDetailMode::Disable)),
-            )
-                .into_response()
-        }),
+        post(
+            move |headers: HeaderMap, Json(body): Json<Value>| async move {
+                if body["method"] != "server/discover" {
+                    return StatusCode::NOT_FOUND.into_response();
+                }
+                if let Err(response) = validate_modern_request(&body, &headers) {
+                    return response;
+                }
+                let Ok(request) = serde_json::from_value::<JsonRpcRequest>(body) else {
+                    return StatusCode::BAD_REQUEST.into_response();
+                };
+                (
+                    [
+                        ("cache-control", "no-store"),
+                        (PROBE_HEADER, proof.to_str().unwrap()),
+                    ],
+                    Json(mcp::handle_server_discover(
+                        &request,
+                        ShowDetailMode::Disable,
+                    )),
+                )
+                    .into_response()
+            },
+        ),
     )
 }
 
@@ -2184,7 +2192,7 @@ mod tests {
         }
         let (success, widgets) = tracked.expect("missing bootstrap tools/list event");
         assert!(success);
-        assert_eq!(widgets.len(), 10);
+        assert_eq!(widgets.len(), 7);
         assert_eq!(
             widgets
                 .iter()
@@ -2192,9 +2200,6 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![
                 "run_command",
-                "start_command",
-                "poll_command",
-                "cancel_command",
                 "catdesk_instruction",
                 "read",
                 "search",
@@ -3023,6 +3028,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "requires a working Linux workspace sandbox"]
     async fn background_command_survives_separate_stateless_http_requests() {
         let workspace_root = unique_temp_path("catdesk-post-mcp-command-job");
         let config_root = unique_temp_path("catdesk-post-mcp-command-job-config");
@@ -3037,7 +3043,7 @@ mod tests {
         )
         .expect("create app state");
         app.tool_mode = ToolMode::MultiTools;
-        app.sandbox_enabled = false;
+        app.sandbox_enabled = true;
         let app_state = Arc::new(Mutex::new(app));
         let (ui_tx, _ui_rx) = unbounded_channel();
         let command_jobs = CommandJobManager::new();

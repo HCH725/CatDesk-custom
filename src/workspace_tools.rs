@@ -7,8 +7,9 @@ use serde_json::Value;
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command as ProcessCommand, Stdio};
+use std::sync::OnceLock;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command as TokioCommand;
 use tokio::time::{Duration, Instant, timeout, timeout_at};
@@ -258,8 +259,278 @@ fn safe_limit(value: Option<usize>, default_value: usize, hard_max: usize) -> us
     value.unwrap_or(default_value).clamp(1, hard_max)
 }
 
-fn resolve_target_path(workspace_root: &str, path: &str) -> Result<PathBuf, String> {
-    command::resolve_workspace_path(workspace_root, Some(path))
+// External roots are a per-worker launch allowlist, not a shell sandbox.
+struct ProjectRoot {
+    path: PathBuf,
+    writable: bool,
+}
+
+fn norm(path: PathBuf) -> PathBuf {
+    command::normalize_windows_verbatim_path(path)
+}
+
+#[cfg(unix)]
+fn same_filesystem(a: &Path, b: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match (a.metadata(), b.metadata()) {
+        (Ok(a), Ok(b)) => a.dev() == b.dev(),
+        _ => false,
+    }
+}
+
+#[cfg(not(unix))]
+fn same_filesystem(_a: &Path, _b: &Path) -> bool {
+    true
+}
+
+fn project_directory(path: &Path, home: &Path) -> bool {
+    let Some(parent) = path.parent() else {
+        return false;
+    };
+    if parent.parent().is_none()
+        || home.starts_with(path)
+        || path.parent() == home.parent()
+        || !path.is_dir()
+        || !same_filesystem(path, parent)
+    {
+        return false;
+    }
+    if cfg!(unix)
+        && [
+            "/dev",
+            "/etc",
+            "/private/etc",
+            "/proc",
+            "/sys",
+            "/System",
+            "/Library",
+        ]
+        .iter()
+        .any(|protected| path.starts_with(protected))
+    {
+        return false;
+    }
+    if cfg!(target_os = "macos")
+        && path
+            .strip_prefix("/Volumes")
+            .ok()
+            .is_some_and(|rest| rest.components().count() < 2)
+    {
+        return false;
+    }
+    // Do not opt account settings and credential-store directories into this layer.
+    !path
+        .strip_prefix(home)
+        .ok()
+        .and_then(|rest| rest.components().next())
+        .map(|c| c.as_os_str().to_string_lossy())
+        .is_some_and(|name| name.starts_with('.') || name.eq_ignore_ascii_case("Library"))
+}
+
+fn configured_project_dirs(name: &str, home: &Path) -> Vec<PathBuf> {
+    std::env::var_os(name).map_or_else(Vec::new, |paths| {
+        std::env::split_paths(&paths)
+            .filter_map(|p| {
+                let p = norm(p);
+                if !p.is_absolute() || p.components().any(|part| part == Component::ParentDir) {
+                    return None;
+                }
+                // Require the physical path. A configured alias must not change
+                // scope when a disposable search worker starts later.
+                let canonical = norm(p.canonicalize().ok()?);
+                (p == canonical && project_directory(&canonical, home)).then_some(canonical)
+            })
+            .collect()
+    })
+}
+
+fn paths_overlap(a: &Path, b: &Path) -> bool {
+    a.starts_with(b) || b.starts_with(a)
+}
+
+fn external_projects() -> &'static [ProjectRoot] {
+    static ROOTS: OnceLock<Vec<ProjectRoot>> = OnceLock::new();
+    ROOTS.get_or_init(|| {
+        let Some(home) = std::env::home_dir()
+            .filter(|home| home.is_absolute())
+            .and_then(|home| home.canonicalize().ok())
+            .map(norm)
+        else {
+            return Vec::new();
+        };
+        let read = configured_project_dirs("CATDESK_READ_ROOTS", &home);
+        let write = configured_project_dirs("CATDESK_WRITE_ROOTS", &home);
+        // Distinct overlapping directories do not express a clear grant.
+        // Listing the exact same directory in both sets opts in to writes.
+        read.iter()
+            .filter(|path| {
+                !read
+                    .iter()
+                    .any(|other| *path != other && paths_overlap(path, other))
+            })
+            .map(|path| ProjectRoot {
+                path: path.clone(),
+                writable: write.contains(path),
+            })
+            .collect()
+    })
+}
+
+#[derive(Clone, Copy)]
+enum Scope {
+    Read,
+    Write,
+    WorkspaceOnly,
+}
+
+// For a missing target, append only normal components to a checked, existing
+// parent. A dangling alias or inaccessible path is not a creatable target.
+fn canonical_in_project(
+    candidate: &Path,
+    project: &Path,
+    external: bool,
+) -> Result<PathBuf, String> {
+    let mut missing = Vec::new();
+    let mut current = candidate;
+    loop {
+        match current.canonicalize() {
+            Ok(path) => {
+                let mut resolved = norm(path);
+                if !resolved.starts_with(project)
+                    || (external
+                        && (resolved != norm(current.to_path_buf())
+                            || !same_filesystem(&resolved, project)))
+                    || (!missing.is_empty() && !resolved.is_dir())
+                {
+                    return Err("Path is outside the authorized project directory.".into());
+                }
+                resolved.extend(missing.into_iter().rev());
+                return Ok(resolved);
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(_) => {
+                return Err(
+                    "Path could not be resolved within the authorized project directory.".into(),
+                );
+            }
+        }
+        match fs::symlink_metadata(current) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            _ => {
+                return Err(
+                    "Path could not be resolved within the authorized project directory.".into(),
+                );
+            }
+        }
+        match current.components().next_back() {
+            Some(Component::Normal(name)) => missing.push(name),
+            _ => {
+                return Err(
+                    "Path could not be resolved within the authorized project directory.".into(),
+                );
+            }
+        }
+        current = current
+            .parent()
+            .ok_or("Path has no authorized parent directory.")?;
+    }
+}
+
+fn scoped_path(
+    workspace_root: &str,
+    cwd: Option<&Path>,
+    input: &Path,
+    scope: Scope,
+) -> Result<(PathBuf, PathBuf), String> {
+    let workspace = workspace_root_path(workspace_root)?;
+    if input.components().any(|c| c == Component::ParentDir)
+        || (!input.is_absolute()
+            && (input.has_root()
+                || input
+                    .components()
+                    .any(|c| matches!(c, Component::Prefix(_)))))
+    {
+        return Err("Use a normalized path in the authorized project directory.".into());
+    }
+    let candidate = if input.is_absolute() {
+        norm(input.to_path_buf())
+    } else {
+        cwd.unwrap_or(&workspace).join(input)
+    };
+    if candidate.starts_with(&workspace) || candidate.starts_with(Path::new(workspace_root)) {
+        let target = canonical_in_project(&candidate, &workspace, false)?;
+        return Ok((target, workspace));
+    }
+
+    if input.is_absolute() && !matches!(scope, Scope::WorkspaceOnly) {
+        if let Some(project) = external_projects().iter().find(|project| {
+            !paths_overlap(&workspace, &project.path)
+                && candidate.starts_with(&project.path)
+                && (!matches!(scope, Scope::Write) || project.writable)
+        }) {
+            let target = canonical_in_project(&candidate, &project.path, true)?;
+            return Ok((target, project.path.clone()));
+        }
+    }
+    Err("Path is outside the authorized project directory for this operation.".into())
+}
+
+pub(crate) fn resolve_workspace_cwd(
+    workspace_root: &str,
+    path: Option<&str>,
+) -> Result<PathBuf, String> {
+    scoped_path(
+        workspace_root,
+        None,
+        Path::new(path.unwrap_or(".")),
+        Scope::WorkspaceOnly,
+    )
+    .map(|(target, _)| target)
+}
+
+pub(crate) fn resolve_read_path_from_cwd(
+    workspace_root: &str,
+    cwd: &Path,
+    path: Option<&str>,
+) -> Result<PathBuf, String> {
+    scoped_path(
+        workspace_root,
+        Some(cwd),
+        Path::new(path.unwrap_or(".")),
+        Scope::Read,
+    )
+    .map(|(target, _)| target)
+}
+
+pub(crate) fn resolve_write_path_from_cwd(
+    workspace_root: &str,
+    cwd: &Path,
+    path: &Path,
+) -> Result<PathBuf, String> {
+    scoped_path(workspace_root, Some(cwd), path, Scope::Write).map(|(target, _)| target)
+}
+
+fn resolve_read_path(workspace_root: &str, path: Option<&str>) -> Result<PathBuf, String> {
+    scoped_path(
+        workspace_root,
+        None,
+        Path::new(path.unwrap_or(".")),
+        Scope::Read,
+    )
+    .map(|(target, _)| target)
+}
+
+pub(crate) fn resolve_target_path(workspace_root: &str, path: &str) -> Result<PathBuf, String> {
+    let (target, project) = scoped_path(workspace_root, None, Path::new(path), Scope::Write)?;
+    if target == project {
+        return Err("A configured project directory cannot be replaced or removed.".into());
+    }
+    if project != workspace_root_path(workspace_root)?
+        && target.metadata().ok().is_some_and(|meta| !meta.is_file())
+    {
+        return Err("Extra project write permission applies to regular files only.".into());
+    }
+    Ok(target)
 }
 
 /// Planning and the read share this check so an unreadable path fails the same
@@ -277,7 +548,7 @@ fn readable_size(target: &Path) -> Result<u64, String> {
 
 fn read_file(workspace_root: &str, path: &str, budget: usize) -> Result<ReadFileOutput, String> {
     let root = workspace_root_path(workspace_root)?;
-    let target = resolve_target_path(workspace_root, path)?;
+    let target = resolve_read_path(workspace_root, Some(path))?;
     let size_bytes = readable_size(&target)?;
     let mut file =
         fs::File::open(&target).map_err(|error| format!("{error}: {}", target.display()))?;
@@ -383,7 +654,7 @@ struct PlannedRead {
 }
 
 fn plan_read(workspace_root: &str, path: &str) -> PlannedRead {
-    let resolved = resolve_target_path(workspace_root, path);
+    let resolved = resolve_read_path(workspace_root, Some(path));
     let target = resolved.as_ref().ok().cloned();
     let size_bytes = resolved.and_then(|target| readable_size(&target));
     match size_bytes {
@@ -567,7 +838,7 @@ pub fn list_files_filtered(
     filter: command::FileListingFilter,
 ) -> Result<ListFilesOutput, String> {
     let root = workspace_root_path(workspace_root)?;
-    let start = command::resolve_workspace_path(workspace_root, path)?;
+    let start = resolve_read_path(workspace_root, path)?;
     if !start.exists() {
         return Err(format!("Path not found: {}", start.display()));
     }
@@ -602,6 +873,9 @@ pub fn list_files_filtered(
 
             let path = entry.path();
             let ft = entry.file_type().map_err(|e| e.to_string())?;
+            if !start.starts_with(&root) && (ft.is_symlink() || !same_filesystem(&path, &start)) {
+                continue;
+            }
             let rel = to_workspace_relative(&root, &path);
             let rel_from_start = path.strip_prefix(&start).unwrap_or(path.as_path());
             let depth = rel_from_start.components().count().saturating_sub(1);
@@ -804,7 +1078,7 @@ fn execute_search(
     }
 
     let root = workspace_root_path(workspace_root)?;
-    let start = command::resolve_workspace_path(workspace_root, options.path.as_deref())?;
+    let start = resolve_read_path(workspace_root, options.path.as_deref())?;
     if !start.exists() {
         return Err(format!("Path not found: {}", start.display()));
     }
@@ -839,6 +1113,9 @@ fn execute_search(
         no_ignore: options.no_ignore,
     };
 
+    if !start.starts_with(&root) {
+        return search_text_rust(&root, &start, resolved, "Scoped project search.".into());
+    }
     if command_available("rg") {
         return search_text_rg(&root, &start, resolved).map_err(|e| match e {
             SearchBackendError::Unavailable => "ripgrep disappeared while running search".into(),
@@ -887,6 +1164,7 @@ fn search_text_rg(
     options: ResolvedSearchTextOptions<'_>,
 ) -> Result<SearchTextOutput, SearchBackendError> {
     let mut command = ProcessCommand::new("rg");
+    command.arg("--no-config");
     command
         .current_dir(&root)
         .arg("--json")
@@ -1291,11 +1569,14 @@ fn collect_search_files(
 ) -> Result<Vec<PathBuf>, String> {
     let glob = compile_search_glob(options.glob)?;
     let mut builder = WalkBuilder::new(start);
+    let external = !start.starts_with(root);
     builder
+        .follow_links(false)
+        .same_file_system(external)
         .hidden(!options.include_hidden)
-        .parents(!options.no_ignore)
+        .parents(!external && !options.no_ignore)
         .ignore(!options.no_ignore)
-        .git_global(!options.no_ignore)
+        .git_global(!external && !options.no_ignore)
         .git_ignore(!options.no_ignore)
         .git_exclude(!options.no_ignore);
 
@@ -1306,7 +1587,7 @@ fn collect_search_files(
         let Some(file_type) = entry.file_type() else {
             continue;
         };
-        if !file_type.is_file() {
+        if !file_type.is_file() || (external && !same_filesystem(path, start)) {
             continue;
         }
         if let Some(glob) = glob.as_ref() {
@@ -1413,8 +1694,12 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
         let ft = entry.file_type().map_err(|e| e.to_string())?;
         if ft.is_dir() {
             copy_dir_recursive(&src_path, &dst_path)?;
-        } else {
+        } else if ft.is_file() {
             copy_file(&src_path, &dst_path)?;
+        } else {
+            return Err(
+                "Cross-device directory moves do not copy links or special entries.".into(),
+            );
         }
     }
     Ok(())
@@ -1433,6 +1718,14 @@ pub fn move_path(
 
     if !src.exists() {
         return Err(format!("Source path not found: {}", src.display()));
+    }
+
+    if (!src.starts_with(&root) || !dst.starts_with(&root))
+        && !fs::symlink_metadata(&src)
+            .map_err(|e| e.to_string())?
+            .is_file()
+    {
+        return Err("Moves involving an extra project are limited to regular files.".into());
     }
 
     if src == dst {
@@ -1688,6 +1981,147 @@ mod tests {
 
     fn test_workspace(name: &str) -> PathBuf {
         std::env::temp_dir().join(format!("catdesk-workspace-tools-{name}-{}", Uuid::new_v4()))
+    }
+
+    #[test]
+    fn configured_project_roots_require_explicit_access() {
+        const CASE: &str = "CATDESK_TEST_SCOPED_ROOTS_FIXTURE";
+        let Some(base) = std::env::var_os(CASE).map(PathBuf::from) else {
+            let base = test_workspace("scoped-roots");
+            for child in [
+                "worker",
+                "outside",
+                "read-project",
+                "write-project",
+                "users/review-home",
+            ] {
+                fs::create_dir_all(base.join(child)).unwrap();
+            }
+            let temp_home = base.join("users/review-home");
+            let ro = base.join("read-project");
+            let rw = base.join("write-project");
+            let test = ProcessCommand::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "workspace_tools::tests::configured_project_roots_require_explicit_access",
+                ])
+                .env(CASE, &base)
+                .env("HOME", &temp_home)
+                .env("USERPROFILE", &temp_home)
+                .env(
+                    "CATDESK_READ_ROOTS",
+                    std::env::join_paths([&ro, &rw, &temp_home]).unwrap(),
+                )
+                .env("CATDESK_WRITE_ROOTS", std::env::join_paths([&rw]).unwrap())
+                .output()
+                .unwrap();
+            fs::remove_dir_all(&base).unwrap();
+            assert!(
+                test.status.success(),
+                "{}{}",
+                String::from_utf8_lossy(&test.stdout),
+                String::from_utf8_lossy(&test.stderr)
+            );
+            return;
+        };
+        let wk = base.join("worker");
+        let ro = base.join("read-project");
+        let rw = base.join("write-project");
+        let outside = base.join("outside");
+        let home = base.join("users/review-home");
+        let path = |p: PathBuf| p.to_string_lossy().into_owned();
+        let w = wk.to_str().unwrap();
+        let ro_file = path(ro.join("readonly.txt"));
+        let dst = path(rw.join("new/authorized.txt"));
+        let elsewhere = path(outside.join("unlisted.txt"));
+        let home_file = path(home.join("fixture.txt"));
+        fs::write(&ro_file, "read-project-catalog").unwrap();
+        fs::write(&elsewhere, "unlisted fixture").unwrap();
+        fs::write(&home_file, "synthetic home fixture").unwrap();
+
+        let expected_root = norm(wk.canonicalize().unwrap());
+        assert_eq!(resolve_workspace_cwd(w, None).unwrap(), expected_root);
+        assert_eq!(resolve_workspace_cwd(w, Some(".")).unwrap(), expected_root);
+        assert!(resolve_workspace_cwd(w, ro.to_str()).is_err());
+        write_file(w, "workspace.txt", "workspace", false).unwrap();
+        let result = read_files(w, &[ro_file.clone()]).unwrap();
+        assert_eq!(result.files[0].text, "read-project-catalog");
+        assert!(write_file(w, &ro_file, "unapproved mutation", false).is_err());
+        assert!(delete_path(w, &ro_file, false).is_err());
+        assert!(
+            read_files(w, &[elsewhere.clone()]).unwrap().files[0]
+                .error
+                .is_some()
+        );
+        assert!(write_file(w, &elsewhere, "unapproved mutation", false).is_err());
+        assert!(
+            read_files(w, &[home_file]).unwrap().files[0]
+                .error
+                .is_some()
+        );
+
+        write_file(w, &dst, "review fixture", true).unwrap();
+        assert_eq!(
+            read_files(w, &[dst.clone()]).unwrap().files[0].text,
+            "review fixture"
+        );
+        let output = list_files_filtered(
+            w,
+            rw.to_str(),
+            false,
+            None,
+            command::FileListingFilter::FilesOnly,
+        )
+        .unwrap();
+        assert!(
+            output
+                .entries
+                .iter()
+                .any(|item| item.name == "authorized.txt")
+        );
+        let mut request = search_request(&wk, "read-project-catalog");
+        request.options.path = ro.to_str().map(str::to_owned);
+        assert_eq!(execute_search(w, request.options).unwrap().match_count, 1);
+        assert!(delete_path(w, rw.to_str().unwrap(), true).is_err());
+
+        fs::create_dir(wk.join("fixture-folder")).unwrap();
+        let folder_dst = path(rw.join("fixture-folder"));
+        assert!(move_path(w, "fixture-folder", &folder_dst, false, false).is_err());
+        assert!(wk.join("fixture-folder").is_dir());
+
+        let moved = path(rw.join("renamed.txt"));
+        move_path(w, &dst, &moved, false, false).unwrap();
+        assert_eq!(fs::read_to_string(&moved).unwrap(), "review fixture");
+        delete_path(w, &moved, false).unwrap();
+        assert_eq!(
+            fs::read_to_string(&ro_file).unwrap(),
+            "read-project-catalog"
+        );
+        assert_eq!(fs::read_to_string(&elsewhere).unwrap(), "unlisted fixture");
+    }
+
+    #[test]
+    fn a_workspace_boundary_rejects_a_missing_target_under_unapproved_alias() {
+        let base = test_workspace("workspace-boundary");
+        let root = base.join("worker");
+        let outside = base.join("outside");
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside, root.join("unlisted-dir")).unwrap();
+            assert!(resolve_target_path(root.to_str().unwrap(), "unlisted-dir/new.txt").is_err());
+        }
+        assert!(
+            write_file(
+                root.to_str().unwrap(),
+                outside.join("new.txt").to_str().unwrap(),
+                "fixture",
+                false
+            )
+            .is_err()
+        );
+        fs::remove_dir_all(&base).unwrap();
     }
 
     fn search_request(root: &Path, pattern: &str) -> SearchWorkerRequest {

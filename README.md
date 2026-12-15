@@ -2,6 +2,11 @@
 
 **English** | [繁體中文](README.zh-TW.md)
 
+> **CatDesk-custom review candidate:** This public downstream is based on
+> upstream v0.10.0. See [workspace and permission differences](docs/downstream-workspaces.md)
+> before migrating. The source review does not replace a running installation.
+> The distribution and service examples below describe upstream defaults.
+
 An open-source tool that lets you use ChatGPT Chat as a local coding agent. No reverse engineering, no API, no Codex, no Work mode. A ChatGPT Plus subscription is enough.
 
 <p align="center">
@@ -255,7 +260,7 @@ This means Project A and Project B can stay isolated behind their own CatDesk wo
 
 # Tools
 
-`Read & write` exposes 10 local tools (11 with Library handoff), and `Read-only` exposes 3 (4 with handoff).
+A structured-only `Read & write` worker exposes 7 local tools (8 with Library handoff); a worker with the supported Linux workspace shell sandbox enabled also exposes the three job tools. `Read-only` exposes 3 (4 with handoff).
 
 CatDesk's local tools in `multi-tools` mode are:
 
@@ -268,12 +273,12 @@ CatDesk's local tools in `multi-tools` mode are:
 | `edit`                | Write | Applies guarded replace/range edits atomically                             |
 | `create_handoff`      | Read  | Optional: prepares a workspace-specific Library handoff without changing the workspace |
 | `delete`              | Write | Deletes a file or directory                                                |
-| `run_command`         | Shell | Runs a short shell command and waits for completion                        |
+| `run_command`         | Shell | Runs a structured listing or move; general shell needs the workspace sandbox                        |
 | `start_command`       | Job   | Starts a long-running shell command and immediately returns a job ID       |
 | `poll_command`        | Job   | Reads incremental output and status from a background command              |
 | `cancel_command`      | Job   | Stops a background command and its child process tree                      |
 
-Long-running commands are deliberately decoupled from the lifetime of an MCP HTTP request. Builds, compilation, dependency installation, long test suites, and development servers should use `start_command`, then `poll_command` with the returned cursor. Poll responses are bounded; if `hasMoreOutput` is true, keep polling with `nextCursor` even after the command reaches a terminal state to drain the remaining buffered output. `run_command` remains the simpler path for short commands and has a 120-second maximum timeout.
+When the supported workspace sandbox is enabled, long-running commands are decoupled from the lifetime of an MCP HTTP request. Builds, compilation, dependency installation, long test suites, and development servers should use `start_command`, then `poll_command` with the returned cursor. Poll responses are bounded; if `hasMoreOutput` is true, keep polling with `nextCursor` even after the command reaches a terminal state to drain the remaining buffered output. `run_command` remains the simpler path for short commands and has a 120-second maximum timeout.
 
 If browser mode is enabled, CatDesk can also expose extra browser/devtools tools. Those are provided by the browser bridge, so the exact list depends on your environment.
 
@@ -356,7 +361,7 @@ Workspace is the root directory CatDesk is allowed to work in.
 
 By default, it is the directory where you launch CatDesk. You can also override it with `WORKSPACE_ROOT`.
 
-File tools use this directory as their base path, and paths outside the workspace are rejected.
+File tools use this directory as their base path. Outside paths require an explicit grant to a [project folder](docs/downstream-workspaces.md), and these grants do not enable shell execution.
 
 ## Where should AGENTS.md go?
 

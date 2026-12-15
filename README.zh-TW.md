@@ -2,6 +2,10 @@
 
 [English](README.md) | **繁體中文**
 
+> **CatDesk-custom 審查版：** 本公開下游以 v0.10.0 為基底。升級前請先看
+> [工作區與權限差異](docs/downstream-workspaces.md)。審查程式碼不會替換現有部署，
+> 下列套件與服務範例為上游用法。
+
 一個開源工具，讓你直接把 ChatGPT Chat 模式當成本機 coding agent 用。不做逆向工程、無需 API、不用 Codex/Work 模式，有 ChatGPT Plus 訂閱就行。
 
 <p align="center">
@@ -255,7 +259,7 @@ CatDesk 要求 `tools/call` 帶有 `_meta["openai/session"]`，作為匿名對�
 
 # 工具
 
-「讀寫」提供 10 個本機工具（開啟 Library handoff 後是 11 個），「唯讀」提供 3 個（開啟後是 4 個）。
+僅支援結構化操作的「讀寫」工作區提供 7 個本機工具（開啟 Library handoff 後是 8 個）；具支援且啟用工作區 shell 沙盒的 Linux 工作區另有 3 個背景作業工具。「唯讀」提供 3 個（開啟後是 4 個）。
 
 `multi-tools` 模式提供以下工具：
 
@@ -268,12 +272,12 @@ CatDesk 要求 `tools/call` 帶有 `_meta["openai/session"]`，作為匿名對�
 | `edit`                  | 寫入  | 以檢查條件保護的方式套用 replace/range 編輯，整批操作會一次完成             |
 | `create_handoff`        | 讀取  | 選用：產生這個 workspace 專用的 Library handoff，不會修改 workspace        |
 | `delete`                | 寫入  | 刪除檔案或目錄                                                           |
-| `run_command`           | Shell | 執行短時間的 Shell 指令並等待完成                                        |
+| `run_command`           | Shell | 支援結構化列目錄或移動；一般 shell 須有工作區沙盒                                        |
 | `start_command`         | Job   | 啟動長時間執行的指令，立即回傳 job ID                                    |
 | `poll_command`          | Job   | 讀取背景指令的新輸出與目前狀態                                           |
 | `cancel_command`        | Job   | 停止背景指令以及它啟動的子程序                                           |
 
-長時間執行的指令不會綁在單次 MCP HTTP request 上。像是 build、編譯、安裝 dependency、跑大型 test suite 或啟動 development server，都應該用 `start_command`，再拿回傳的 cursor 呼叫 `poll_command`。每次 poll 回傳的內容有大小上限；如果 `hasMoreOutput` 是 true，就算 job 已經結束，也要繼續用 `nextCursor` 往後讀，直到剩餘輸出全部讀完。`run_command` 則適合很快就會跑完的指令，timeout 上限是 120 秒。
+只有啟用支援的工作區沙盒，才可提交一般背景指令；這類指令不會綁在單次 MCP HTTP request 上。像是 build、編譯、安裝 dependency、跑大型 test suite 或啟動 development server，都應該用 `start_command`，再拿回傳的 cursor 呼叫 `poll_command`。每次 poll 回傳的內容有大小上限；如果 `hasMoreOutput` 是 true，就算 job 已經結束，也要繼續用 `nextCursor` 往後讀，直到剩餘輸出全部讀完。`run_command` 則適合很快就會跑完的指令，timeout 上限是 120 秒。
 
 如果有開啟瀏覽器模式，CatDesk 還會提供額外的 browser/devtools 工具。這些工具是由 browser bridge 提供，所以實際有哪些工具會依你的環境而定。
 
@@ -356,7 +360,7 @@ Workspace 就是 CatDesk 可以操作的根目錄。
 
 預設是你啟動 CatDesk 時所在的目錄，也可以用 `WORKSPACE_ROOT` 指定其他位置。
 
-所有檔案工具都會以這個目錄為基準；超出 workspace 的路徑會直接被拒絕。
+檔案工具以這個目錄為基準。超出 workspace 的路徑須屬於[明確授權的專案子目錄](docs/downstream-workspaces.md)；授權結構化檔案操作不等於授權 shell。
 
 ## AGENTS.md 要放哪裡？
 

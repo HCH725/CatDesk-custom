@@ -68,61 +68,6 @@ pub fn clamp_timeout(t: Option<u64>) -> u64 {
     }
 }
 
-/// Resolve `input` relative to `workspace_root`, rejecting path traversal.
-pub fn resolve_workspace_path(
-    workspace_root: &str,
-    input: Option<&str>,
-) -> Result<PathBuf, String> {
-    let root = Path::new(workspace_root)
-        .canonicalize()
-        .map(normalize_windows_verbatim_path)
-        .map_err(|e| e.to_string())?;
-    let input = input.unwrap_or(".");
-
-    let candidate = if Path::new(input).is_absolute() {
-        PathBuf::from(input)
-    } else {
-        root.join(input)
-    };
-
-    let candidate = normalize_windows_verbatim_path(candidate.canonicalize().unwrap_or(candidate));
-    if !candidate.starts_with(&root) {
-        return Err(format!(
-            "Path escapes workspace root: {}",
-            candidate.display()
-        ));
-    }
-    Ok(candidate)
-}
-
-/// Resolve `input` relative to `cwd`, rejecting path traversal outside the workspace root.
-pub fn resolve_command_path(
-    workspace_root: &str,
-    cwd: &Path,
-    input: Option<&str>,
-) -> Result<PathBuf, String> {
-    let root = Path::new(workspace_root)
-        .canonicalize()
-        .map(normalize_windows_verbatim_path)
-        .map_err(|e| e.to_string())?;
-    let input = input.unwrap_or(".");
-
-    let candidate = if Path::new(input).is_absolute() {
-        PathBuf::from(input)
-    } else {
-        cwd.join(input)
-    };
-
-    let candidate = normalize_windows_verbatim_path(candidate.canonicalize().unwrap_or(candidate));
-    if !candidate.starts_with(&root) {
-        return Err(format!(
-            "Path escapes workspace root: {}",
-            candidate.display()
-        ));
-    }
-    Ok(candidate)
-}
-
 pub fn normalize_windows_verbatim_path(path: PathBuf) -> PathBuf {
     normalize_windows_verbatim_path_impl(path)
 }
@@ -961,29 +906,6 @@ mod tests {
 
     fn test_workspace(name: &str) -> PathBuf {
         std::env::temp_dir().join(format!("catdesk-command-{name}-{}", Uuid::new_v4()))
-    }
-
-    #[test]
-    fn resolve_workspace_path_defaults_to_workspace_root_for_missing_or_dot_cwd() {
-        let workspace_root = test_workspace("resolve-default");
-        std::fs::create_dir_all(&workspace_root).expect("create workspace");
-        let workspace_root_str = workspace_root.to_string_lossy().into_owned();
-        let expected = normalize_windows_verbatim_path(
-            workspace_root
-                .canonicalize()
-                .expect("canonicalize workspace"),
-        );
-
-        assert_eq!(
-            resolve_workspace_path(&workspace_root_str, None).expect("resolve missing cwd"),
-            expected
-        );
-        assert_eq!(
-            resolve_workspace_path(&workspace_root_str, Some(".")).expect("resolve dot cwd"),
-            expected
-        );
-
-        let _ = std::fs::remove_dir_all(workspace_root);
     }
 
     #[tokio::test]
