@@ -2,6 +2,8 @@
 
 [English](README.md) | **繁體中文**
 
+> macOS 客製工作區：[受限背景命令與本機 Hermes 具名會話](docs/guarded-macos-hermes.md)。
+
 一個開源工具，讓你直接把 ChatGPT Chat 模式當成本機 coding agent 用。不做逆向工程、無需 API、不用 Codex/Work 模式，有 ChatGPT Plus 訂閱就行。
 
 <p align="center">

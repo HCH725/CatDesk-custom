@@ -1738,6 +1738,168 @@ mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
     use tokio::sync::{Mutex, mpsc::unbounded_channel};
 
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    #[ignore = "requires an isolated synthetic native Hermes Gateway"]
+    async fn candidate_guarded_jobs_and_typed_hermes() {
+        async fn call(s: &ServerState, tool: &str, args: Value) -> Value {
+            // Repeating the request id is an MCP transport retry, not a new history check.
+            let mut envelope: Value = serde_json::from_slice(&tool_call_body(tool, args)).unwrap();
+            envelope["id"] = json!(uuid::Uuid::new_v4().to_string());
+            let body = Bytes::from(serde_json::to_vec(&envelope).unwrap());
+            let response = post_mcp(State(s.clone()), body).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            let raw = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+            let body: Value = serde_json::from_slice(&raw).unwrap();
+            if body.pointer("/result/isError").and_then(Value::as_bool) == Some(true) {
+                return json!({"success":false,"details":body.pointer("/result/content")});
+            }
+            body.pointer("/result/structuredContent").unwrap_or_else(|| {
+                panic!("missing structured result for {tool}, error={}", body["error"]["code"])
+            }).clone()
+        }
+
+        async fn background(s: &ServerState, command: &str) -> (String, String) {
+            let first = call(s, "start_command", json!({"command":command, "timeout":22000})).await;
+            let id = first["jobId"].as_str().unwrap_or_else(|| panic!("missing job id: {first}")).to_string();
+            assert!(uuid::Uuid::parse_str(&id).is_ok());
+            let mut cursor = 0u64;
+            let mut stdout = String::new();
+            let mut stderr = String::new();
+            for _ in 0..96 {
+                let status = call(s, "poll_command", json!({"job_id":id,"after":cursor,"wait_ms":250})).await;
+                assert_eq!(status["jobId"], id);
+                cursor = status["nextCursor"].as_u64().unwrap_or(cursor);
+                for event in status["events"].as_array().unwrap() {
+                    if let Some(message) = event["text"].as_str() {
+                        if event["stream"] == "stdout" {stdout.push_str(message);} else {stderr.push_str(message);}
+                    }
+                }
+                if matches!(status["state"].as_str(), Some("failed" | "timed_out" | "canceled" | "cancelled")) {
+                    panic!("background job did not complete: state={}, exit={} output={} diagnostic={}",
+                        status["state"], status["exitCode"], stdout.trim(), stderr.trim());
+                }
+                if status["state"] == "succeeded" && status["hasMoreOutput"] == false {
+                    assert_eq!(status["exitCode"], 0);
+                    return (id, stdout);
+                }
+            }
+            panic!("failed to reach a terminal background result")
+        }
+
+        fn quote(s: &str) -> String {
+            format!("'{}'", s.replace('\'', "'\"'\"'"))
+        }
+        async fn ipc(s: &ServerState, socket: &str, payload: Value, guards: &str) -> (String, Value) {
+            let scope_job = if guards.is_empty() {
+                String::new()
+            } else {
+                // Ordinary background command is real, but cannot access even the Hermes socket.
+                let command = format!("set -eu\n{guards}\nif /usr/bin/nc -U -w 2 {} </dev/null >/dev/null 2>&1; then exit 46; fi\nprintf SCOPED_SHELL_OK",
+                                      quote(socket));
+                let (id, output) = background(s, &command).await;
+                assert_eq!(output, "SCOPED_SHELL_OK");
+                id
+            };
+            let reply = call(s, "hermes_session", payload).await;
+            if reply["success"] == true {
+                (scope_job, json!({"ok":true,"result":reply["hermes"]}))
+            } else {
+                assert_eq!(reply["success"], false, "{reply}");
+                (scope_job, json!({"ok":false,"error":"denied"}))
+            }
+        }
+        async fn wait_for_history(s: &ServerState, socket: &str, sid: &str, content: &str) -> Value {
+            for _ in 0..50 {
+                let (_, reply) = ipc(s, socket, json!({"op":"history","session_id":sid}), "").await;
+                assert_eq!(reply["ok"], true, "{reply}");
+                let result = &reply["result"];
+                assert_eq!(result["session_id"], sid);
+                let seen = result["messages"].as_array().unwrap().iter().any(|message| {
+                    message["role"] == "assistant" && message["content"] == content
+                });
+                if seen {return result.clone();}
+                tokio::time::sleep(std::time::Duration::from_millis(140)).await;
+            }
+            panic!("the same session did not gain the expected stored reply")
+        }
+
+        let root = PathBuf::from(std::env::var_os("A1_COMPOSITE").unwrap());
+        let socket = root.join("ipc/h.sock");
+        let socket = socket.to_str().unwrap();
+        let a = root.join("ipc/denied.sock");
+        let gw_port = std::env::var("A1_FIXTURE_GW_PORT").unwrap();
+        assert!(gw_port.parse::<u16>().is_ok());
+        let mut app = AppState::new_for_test(0, root.join("project").to_string_lossy().into_owned(),
+                                            root.join("ct/catdesk.toml")).unwrap();
+        app.tool_mode = ToolMode::MultiTools;
+        app.sandbox_enabled = true;
+        let (ui_tx, _ui_rx) = unbounded_channel();
+        let jobs = CommandJobManager::new();
+        let s = ServerState {
+            app: Arc::new(Mutex::new(app)), devtools: None, command_jobs: jobs.clone(), ui_events: ui_tx,
+            instruction_gate: Arc::new(InstructionGate::new(false)),
+            workspace_action_secret: new_workspace_action_secret(),
+        };
+        let onboarding = call(&s,"catdesk_instruction",json!({
+            "model_id":"unknown","variant":"unknown","environment":"chat"
+        })).await;
+        assert_eq!(onboarding["toolName"], "catdesk_instruction");
+
+        let guards = format!(r#"
+test "$(/bin/cat input.txt)" = project-fixture
+printf approved-write > authorized-output.txt
+test "$(/bin/cat ../readonly/input.txt)" = readonly-fixture
+if (printf x > ../readonly/blocked.txt) 2>/dev/null; then exit 41; fi
+if /bin/cat ../backup/input.txt >/dev/null 2>&1 || (printf x > ../backup/blocked.txt) 2>/dev/null; then exit 42; fi
+if /bin/cat ../unlisted/input.txt >/dev/null 2>&1 || (printf x > ../unlisted/blocked.txt) 2>/dev/null; then exit 43; fi
+if /usr/bin/nc -U -w 2 {} </dev/null >/dev/null 2>&1; then exit 44; fi
+if /usr/bin/nc -z -w 2 127.0.0.1 {} >/dev/null 2>&1; then exit 45; fi
+"#, quote(a.to_str().unwrap()),gw_port);
+        let title = "A1 scoped Hermes handoff";
+        let begin = json!({"op":"create","request_id":"a1-composite-create","title":title});
+        let (create_job, created) = ipc(&s, socket, begin.clone(), &guards).await;
+        assert_eq!(created["ok"], true, "{created}");
+        assert_eq!(created["result"]["title"], title);
+        let sid = created["result"]["session_id"].as_str().unwrap();
+        let (_, retried) = ipc(&s, socket, begin, "").await;
+        assert_eq!(retried["result"]["session_id"], sid);
+        let (_, other) = ipc(&s, socket, json!({"op":"history","session_id":format!("local-{}", "a".repeat(64))}), "").await;
+        assert_eq!(other, json!({"ok":false,"error":"denied"}));
+        let (_, wrong_action) = ipc(&s, socket, json!({"op":"exec","command":"printf synthetic"}), "").await;
+        assert_eq!(wrong_action, json!({"ok":false,"error":"denied"}));
+
+        let (_, accepted) = ipc(&s, socket, json!({
+            "op":"submit","session_id":sid,"input_id":"synthetic-one","text":"A1_SYNTHETIC_INPUT_ONE"
+        }), "").await;
+        assert_eq!(accepted["result"], json!({"session_id":sid,"status":"queued"}));
+        let marker = call(&s, "write", json!({"path":"release-detached","content":"authorize test release"})).await;
+        assert_eq!(marker["toolName"], "write", "{marker}");
+        assert_eq!(std::fs::read_to_string(root.join("project/release-detached")).unwrap(),
+                   "authorize test release");
+        let first = wait_for_history(&s, socket, sid, "A1_SYNTHETIC_BACKGROUND_FINISHED").await;
+        assert_eq!(first["title"], title);
+        assert!(root.join("runtime/viewer-free-before-model-completion").is_file());
+
+        let (_, resumed) = ipc(&s, socket, json!({
+            "op":"submit","session_id":sid,"input_id":"synthetic-two","text":"A1_SYNTHETIC_INPUT_TWO"
+        }), "").await;
+        assert_eq!(resumed["result"], json!({"session_id":sid,"status":"queued"}));
+        let second = wait_for_history(&s,socket,sid,"A1_SYNTHETIC_RESUME_FINISHED").await;
+        assert!(second["messages"].as_array().unwrap().iter().any(|message| {
+            message["role"] == "assistant" && message["content"] == "A1_SYNTHETIC_BACKGROUND_FINISHED"
+        }));
+
+        let replay = call(&s,"poll_command",json!({"job_id":create_job,"after":0,"wait_ms":0})).await;
+        assert_eq!(replay["jobId"], create_job);
+        assert_eq!(replay["state"], "succeeded");
+        assert!(replay["events"].as_array().unwrap().iter().any(|event| event["text"].as_str().is_some_and(|s| s.contains("SCOPED_SHELL_OK"))));
+        std::fs::write(root.join("project/composite-session-id"), sid).unwrap();
+        jobs.cancel_all().await;
+        println!("A1_CHAIN_OK: candidate_scoped_job={create_job} native_hermes_session={sid}");
+    }
+
+
     static WORKSPACE_ROUTING_TEST_MUTEX: Mutex<()> = Mutex::const_new(());
 
     fn mock_worker_health(workspace: &std::path::Path) -> Router {
@@ -5056,4 +5218,69 @@ async fn delete_mcp(State(s): State<ServerState>) -> Response<Body> {
         .header(header::CONTENT_TYPE, "application/json")
         .body(Body::from(r#"{"status":"ok"}"#))
         .unwrap()
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod candidate_hermes_mcp_boundary {
+    use super::*;
+    use crate::state::{AppState, Mode, ToolMode};
+    use axum::body::to_bytes;
+
+    #[tokio::test]
+    #[ignore = "isolated synthetic workspace and private Unix socket environment required"]
+    async fn typed_tool_is_available_only_for_configured_read_write_workspace() {
+        let root = std::path::PathBuf::from(std::env::var_os("CATDESK_HERMES_PROJECT").unwrap());
+        let sock = std::path::PathBuf::from(std::env::var_os("CATDESK_HERMES_SOCKET").unwrap());
+        let _fixture_socket = tokio::net::UnixListener::bind(&sock).unwrap();
+        let response_for = |cwd: std::path::PathBuf, mode| async move {
+            let mut app = AppState::new_for_test(
+                0, cwd.to_string_lossy().into_owned(), cwd.join("synthetic-state.toml"),
+            ).unwrap();
+            app.tool_mode = mode;
+            app.mode = Mode::Computer;
+            let (ui_events, _) = tokio::sync::mpsc::unbounded_channel();
+            let data = ServerState {
+                app: std::sync::Arc::new(tokio::sync::Mutex::new(app)),
+                devtools: None,
+                command_jobs: CommandJobManager::new(),
+                ui_events,
+                instruction_gate: std::sync::Arc::new(InstructionGate::new(true)),
+                workspace_action_secret: new_workspace_action_secret(),
+            };
+            let body = Bytes::from(serde_json::to_vec(&json!({
+                "jsonrpc": "2.0", "id": "typed-boundary", "method": "tools/list",
+                "params": {"_meta": {
+                    "io.modelcontextprotocol/protocolVersion": mcp::MODERN_MCP_PROTOCOL_VERSION,
+                    "io.modelcontextprotocol/clientCapabilities": {},
+                    "io.modelcontextprotocol/clientInfo": {"name":"scoped-fixture","version":"1.0.0"}
+                }}
+            })).unwrap());
+            let mut headers = HeaderMap::new();
+            headers.insert("mcp-protocol-version", mcp::MODERN_MCP_PROTOCOL_VERSION.parse().unwrap());
+            headers.insert("mcp-method", "tools/list".parse().unwrap());
+            let response = post_mcp_inner(State(data), body, &headers, None).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            let raw = to_bytes(response.into_body(), 1024*1024).await.unwrap();
+            let catalog: Value = serde_json::from_slice(&raw).unwrap();
+            catalog.pointer("/result/tools").unwrap().as_array().unwrap().iter()
+                .any(|row| row["name"]=="hermes_session")
+        };
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&sock, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        assert!(!response_for(root.join("../other").canonicalize().unwrap(), ToolMode::MultiTools).await,
+            "unconfigured worker must not expose the Hermes bridge");
+        assert!(!response_for(root.clone(), ToolMode::ReadOnly).await,
+            "a read-only worker must not expose a mutating session bridge");
+        assert!(response_for(root, ToolMode::MultiTools).await,
+            "the explicitly configured workspace must advertise its typed Hermes tool");
+        mcp::seed_router_devtools_tools_for_tests();
+        let shared = mcp::router_tool_catalog(Some(json!("typed-global-catalog")), ShowDetailMode::Disable)
+            .await.unwrap().result.unwrap();
+        assert!(shared["tools"].as_array().unwrap().iter().any(|row| row["name"] == "hermes_session"),
+                "the shared connector must discover the opt-in typed tool");
+    }
 }

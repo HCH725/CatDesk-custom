@@ -2,6 +2,8 @@
 
 **English** | [繁體中文](README.zh-TW.md)
 
+> Downstream macOS workers: [guarded project commands and the local Hermes session bridge](docs/guarded-macos-hermes.md).
+
 An open-source tool that lets you use ChatGPT Chat as a local coding agent. No reverse engineering, no API, no Codex, no Work mode. A ChatGPT Plus subscription is enough.
 
 <p align="center">

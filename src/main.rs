@@ -9,10 +9,14 @@ mod devtools;
 mod file_lock;
 mod handoff;
 mod headless;
+#[cfg(target_os = "macos")]
+mod hermes_ipc;
 mod instruction_model;
 mod launch_args;
 #[cfg(target_os = "linux")]
 mod linux_sandbox;
+#[cfg(target_os = "macos")]
+mod macos_codex;
 mod macos_terminal;
 mod mascot;
 mod mcp;

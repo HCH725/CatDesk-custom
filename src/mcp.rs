@@ -173,17 +173,28 @@ pub(crate) async fn handle_request_with_show_detail_mode(
     match req.method.as_str() {
         "server/discover" => Some(handle_server_discover(req, show_detail_mode)),
         m if m.starts_with("notifications/") => None,
-        "tools/list" => Some(
-            handle_tools_list_with_show_detail_mode(
-                req,
-                mode,
-                tool_mode,
-                handoff_enabled,
-                devtools,
-                show_detail_mode,
-            )
-            .await,
-        ),
+        "tools/list" => {
+            #[allow(unused_mut)]
+            let mut listing = handle_tools_list_with_show_detail_mode(
+                req, mode, tool_mode, handoff_enabled, devtools, show_detail_mode,
+            ).await;
+            #[cfg(target_os = "macos")]
+            if let Some(tools) = listing.result.as_mut()
+                .and_then(|result| result.get_mut("tools"))
+                .and_then(Value::as_array_mut)
+            {
+                if !crate::macos_codex::available(Path::new(workspace_root), sandbox_enabled) {
+                    tools.retain(|tool| !matches!(tool.get("name").and_then(Value::as_str),
+                        Some("run_command" | "start_command" | "poll_command" | "cancel_command")));
+                }
+                if mode.computer_enabled() && tool_mode.write_tools_enabled()
+                    && crate::hermes_ipc::Route::configured(workspace_root).is_ok()
+                {
+                    tools.push(crate::hermes_ipc::descriptor());
+                }
+            }
+            Some(listing)
+        },
         "tools/call" => {
             let tool_name = tool_name_from_request(req);
             if tool_name != "catdesk_instruction" && !catdesk_instruction_called {
@@ -898,6 +909,12 @@ async fn router_tool_catalog_with_browser_tools(
             );
             tools.push(tool);
         }
+        // The shared catalog describes possible operations; each worker still enforces
+        // the bound project, the private socket and its access mode on tools/call.
+        #[cfg(target_os = "macos")]
+        if crate::hermes_ipc::router_catalog_opt_in() {
+            tools.push(crate::hermes_ipc::descriptor());
+        }
     }
     response
 }
@@ -1218,6 +1235,28 @@ async fn handle_tools_call_with_show_detail_mode(
 
     if tool_name == "create_handoff" && !handoff_enabled {
         return tool_error_response(req, "Unknown tool: create_handoff".to_string());
+    }
+
+    #[cfg(target_os = "macos")]
+    if tool_name == crate::hermes_ipc::TOOL {
+        if !mode.computer_enabled() || !tool_mode.write_tools_enabled() {
+            return tool_error_response(req, "Hermes session creation and prompts require an approved read-write worker.".into());
+        }
+        let route = match crate::hermes_ipc::Route::configured(workspace_root) {
+            Ok(route) => route,
+            Err(_) => return tool_error_response(req, "No private Hermes bridge is configured for the selected worker.".into()),
+        };
+        let args = params.get("arguments").unwrap_or(&Value::Null);
+        return match route.invoke(args).await {
+            Ok(result) => tool_success_response_with_structured(req, result.to_string(), json!({
+                "toolName": crate::hermes_ipc::TOOL, "success": true, "hermes": result
+            })),
+            Err(error) => tool_error_response(req, if error.kind() == std::io::ErrorKind::InvalidInput {
+                "Invalid Hermes action or arguments. Allowed actions: create, submit, history.".into()
+            } else {
+                "The configured Hermes bridge denied the request or is unavailable.".into()
+            }),
+        };
     }
 
     let change_session = (show_detail_mode != ShowDetailMode::Disable).then(|| {

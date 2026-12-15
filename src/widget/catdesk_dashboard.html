@@ -7980,6 +7980,18 @@
 
         function connectMcpApp() {
           var parent = window.parent;
+          var standardHasResult = false;
+
+          // Older ChatGPT hosts may only inject the OpenAI widget globals.
+          // Never consume legacy data from cross-frame postMessage events.
+          function applyLegacyOpenAiResult() {
+            if (standardHasResult || !window.openai) return;
+            var metadata = window.openai.toolResponseMetadata;
+            if (hasPureMetaPayload(metadata)) applyPayload(metadata);
+          }
+          window.addEventListener("openai:set_globals", applyLegacyOpenAiResult);
+          applyLegacyOpenAiResult();
+
           if (parent === window) return;
 
           var protocolVersion = "2026-01-26";
@@ -8019,6 +8031,7 @@
             }
             var toolResponseMetadata = message.params._meta;
             if (hasPureMetaPayload(toolResponseMetadata)) {
+              standardHasResult = true;
               applyPayload(toolResponseMetadata);
             }
           });

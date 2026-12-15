@@ -366,7 +366,17 @@ fn shell_command(
         })
     }
 
-    #[cfg(all(not(windows), not(target_os = "linux")))]
+    #[cfg(target_os = "macos")]
+    {
+        let (command, runtime) =
+            crate::macos_codex::prepare(command, workspace_root, cwd, sandbox_enabled)?;
+        Ok(PreparedShellCommand {
+            command,
+            cleanup_dir: Some(runtime),
+        })
+    }
+
+    #[cfg(all(not(windows), not(target_os = "linux"), not(target_os = "macos")))]
     {
         let _ = workspace_root;
         let _ = cwd;
@@ -934,5 +944,23 @@ mod tests {
             "dropped command future left the process alive"
         );
         let _ = std::fs::remove_dir_all(root);
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod macos_candidate_boundary_tests {
+    use super::*;
+
+    #[test]
+    fn missing_or_disabled_workspace_scope_does_not_build_a_raw_shell() {
+        let approved_fixture = std::env::current_dir().unwrap();
+        assert!(
+            shell_command("printf synthetic", &approved_fixture, &approved_fixture, false).is_err(),
+            "a disabled sandbox must not fall back to bash on macOS"
+        );
+        assert!(
+            shell_command("printf synthetic", Path::new("/"), Path::new("/"), true).is_err(),
+            "the filesystem root must never become a project shell scope"
+        );
     }
 }
